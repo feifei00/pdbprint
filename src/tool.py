@@ -16,12 +16,19 @@ try:
 except ImportError:
     from PyQt6 import QtWidgets, QtCore, QtGui
 
+from .cartoon_struts import build_printable_cartoon, clear_print_helper_models
 from .color_quant import analyze_color_cost, apply_color_quantization
-from .coloring import analyze_structure_chains, smart_color_chains
+from .coloring import (
+    RESIDUE_STRATEGIES,
+    analyze_structure_chains,
+    apply_residue_coloring,
+    smart_color_chains,
+)
 from .export_3mf import export_parts_to_3mf
 from .i18n import I18N
 from .mesh_extract import extract_scene_parts
 from .mesh_ops import analyze_printability, process_parts
+from .molecule_print import build_printable_molecule
 from .prefs import (
     CONFIG_DIR,
     DEFAULT_UI_PREFS,
@@ -48,6 +55,12 @@ class Protein3MFTool(ToolInstance):
         self._last_stats_mode = None
         self._last_group_view = None
         self._current_chain_hex = {}
+        self._inline_colors = {
+            "hbond": "#EFECE6",
+            "disulfide": "#FACC15",
+            "carbon": "#6C757D",
+            "pi": "#E8C56E",
+        }
         self._loading_prefs = True
 
         self.tool_window = MainToolWindow(self)
@@ -169,7 +182,14 @@ class Protein3MFTool(ToolInstance):
         s_row = QtWidgets.QHBoxLayout()
         self.lbl_strategy = QtWidgets.QLabel()
         self.combo_strategy = QtWidgets.QComboBox()
-        for data_val in ("strict_neighbor_entity", "entity_graph", "entity_shades", "graph"):
+        for data_val in (
+            "strict_neighbor_entity",
+            "entity_graph",
+            "entity_shades",
+            "graph",
+            "secondary_structure",
+            "plddt_confidence",
+        ):
             self.combo_strategy.addItem("", data_val)
         self.combo_strategy.currentIndexChanged.connect(self._preview_strategy_stats)
         s_row.addWidget(self.lbl_strategy)
@@ -214,9 +234,14 @@ class Protein3MFTool(ToolInstance):
         mv.addWidget(self.manual_scroll)
         left_col.addWidget(self.box_manual, 1)
 
-        # Right Column: Step 3 Fused Surface
+        # Right Column: Step 3 Printable Builder (Surface / Cartoon / Molecule Tabs)
         self.box_fuse = QtWidgets.QGroupBox()
-        fuse_v = QtWidgets.QVBoxLayout(self.box_fuse)
+        step3_v = QtWidgets.QVBoxLayout(self.box_fuse)
+        self.tab_builder = QtWidgets.QTabWidget()
+
+        # --- Tab 0: Unified Fused Surface ---
+        tab_surf = QtWidgets.QWidget()
+        fuse_v = QtWidgets.QVBoxLayout(tab_surf)
         fuse_params = QtWidgets.QHBoxLayout()
         self.spin_probe = QtWidgets.QDoubleSpinBox()
         self.spin_probe.setRange(1.0, 5.0)
@@ -253,6 +278,148 @@ class Protein3MFTool(ToolInstance):
         fuse_btns.addWidget(self.btn_fuse, 2)
         fuse_btns.addWidget(self.btn_proj_only, 1)
         fuse_v.addLayout(fuse_btns)
+        self.tab_builder.addTab(tab_surf, "")
+
+        # --- Tab 1: Cartoon Ribbon + H-Bonds / Disulfide / Auto-Struts ---
+        tab_cart = QtWidgets.QWidget()
+        cart_v = QtWidgets.QVBoxLayout(tab_cart)
+        c_dim_row = QtWidgets.QHBoxLayout()
+        self.lbl_c_width = QtWidgets.QLabel()
+        self.spin_c_width = QtWidgets.QDoubleSpinBox()
+        self.spin_c_width.setRange(1.2, 6.0)
+        self.spin_c_width.setSingleStep(0.2)
+        self.lbl_c_thick = QtWidgets.QLabel()
+        self.spin_c_thick = QtWidgets.QDoubleSpinBox()
+        self.spin_c_thick.setRange(0.6, 4.0)
+        self.spin_c_thick.setSingleStep(0.1)
+        self.lbl_c_coil = QtWidgets.QLabel()
+        self.spin_c_coil = QtWidgets.QDoubleSpinBox()
+        self.spin_c_coil.setRange(0.8, 4.0)
+        self.spin_c_coil.setSingleStep(0.1)
+        c_dim_row.addWidget(self.lbl_c_width)
+        c_dim_row.addWidget(self.spin_c_width)
+        c_dim_row.addWidget(self.lbl_c_thick)
+        c_dim_row.addWidget(self.spin_c_thick)
+        c_dim_row.addWidget(self.lbl_c_coil)
+        c_dim_row.addWidget(self.spin_c_coil)
+        cart_v.addLayout(c_dim_row)
+
+        hb_row = QtWidgets.QHBoxLayout()
+        self.lbl_hbond_mode = QtWidgets.QLabel()
+        self.combo_hbond = QtWidgets.QComboBox()
+        for val in ("alpha_beta", "beta_only", "all", "off"):
+            self.combo_hbond.addItem("", val)
+        self.lbl_strut_mm = QtWidgets.QLabel()
+        self.spin_hbond_mm = QtWidgets.QDoubleSpinBox()
+        self.spin_hbond_mm.setRange(0.8, 3.5)
+        self.spin_hbond_mm.setSingleStep(0.2)
+        self.btn_hb_color = QtWidgets.QPushButton()
+        self.btn_hb_color.setFixedWidth(74)
+        self.btn_hb_color.clicked.connect(
+            lambda: self._pick_inline_color("hbond", self.btn_hb_color)
+        )
+        hb_row.addWidget(self.lbl_hbond_mode)
+        hb_row.addWidget(self.combo_hbond, 1)
+        hb_row.addWidget(self.lbl_strut_mm)
+        hb_row.addWidget(self.spin_hbond_mm)
+        hb_row.addWidget(self.btn_hb_color)
+        cart_v.addLayout(hb_row)
+
+        ss_row = QtWidgets.QHBoxLayout()
+        self.chk_disulfide = QtWidgets.QCheckBox()
+        self.btn_ss_color = QtWidgets.QPushButton()
+        self.btn_ss_color.setFixedWidth(74)
+        self.btn_ss_color.clicked.connect(
+            lambda: self._pick_inline_color("disulfide", self.btn_ss_color)
+        )
+        self.chk_autostruts = QtWidgets.QCheckBox()
+        ss_row.addWidget(self.chk_disulfide)
+        ss_row.addWidget(self.btn_ss_color)
+        ss_row.addSpacing(8)
+        ss_row.addWidget(self.chk_autostruts, 1)
+        cart_v.addLayout(ss_row)
+
+        lig_row = QtWidgets.QHBoxLayout()
+        self.chk_keep_ligands = QtWidgets.QCheckBox()
+        lig_row.addWidget(self.chk_keep_ligands)
+        cart_v.addLayout(lig_row)
+
+        self.btn_build_cartoon = QtWidgets.QPushButton()
+        self.btn_build_cartoon.setMinimumHeight(34)
+        self.btn_build_cartoon.clicked.connect(self._build_cartoon)
+        cart_v.addWidget(self.btn_build_cartoon)
+        self.tab_builder.addTab(tab_cart, "")
+
+        # --- Tab 2: Small-Molecule Ball-and-Stick / Multi-Bonds / Pi-Rings ---
+        tab_mol = QtWidgets.QWidget()
+        mol_v = QtWidgets.QVBoxLayout(tab_mol)
+        m_row1 = QtWidgets.QHBoxLayout()
+        self.lbl_mol_style = QtWidgets.QLabel()
+        self.combo_mol_style = QtWidgets.QComboBox()
+        for val in ("ball_stick", "stick", "vdw"):
+            self.combo_mol_style.addItem("", val)
+        self.chk_keep_h = QtWidgets.QCheckBox()
+        m_row1.addWidget(self.lbl_mol_style)
+        m_row1.addWidget(self.combo_mol_style, 1)
+        m_row1.addWidget(self.chk_keep_h)
+        mol_v.addLayout(m_row1)
+
+        m_row2 = QtWidgets.QHBoxLayout()
+        self.lbl_atom_scale = QtWidgets.QLabel()
+        self.spin_atom_scale = QtWidgets.QDoubleSpinBox()
+        self.spin_atom_scale.setRange(0.20, 1.20)
+        self.spin_atom_scale.setSingleStep(0.05)
+        self.lbl_h_scale = QtWidgets.QLabel()
+        self.spin_h_scale = QtWidgets.QDoubleSpinBox()
+        self.spin_h_scale.setRange(0.15, 1.00)
+        self.spin_h_scale.setSingleStep(0.05)
+        self.lbl_bond_r = QtWidgets.QLabel()
+        self.spin_bond_r = QtWidgets.QDoubleSpinBox()
+        self.spin_bond_r.setRange(0.10, 0.80)
+        self.spin_bond_r.setSingleStep(0.04)
+        m_row2.addWidget(self.lbl_atom_scale)
+        m_row2.addWidget(self.spin_atom_scale)
+        m_row2.addWidget(self.lbl_h_scale)
+        m_row2.addWidget(self.spin_h_scale)
+        m_row2.addWidget(self.lbl_bond_r)
+        m_row2.addWidget(self.spin_bond_r)
+        mol_v.addLayout(m_row2)
+
+        m_row3 = QtWidgets.QHBoxLayout()
+        self.chk_multi_bonds = QtWidgets.QCheckBox()
+        self.lbl_aromatic = QtWidgets.QLabel()
+        self.combo_aromatic = QtWidgets.QComboBox()
+        for val in ("kekule", "pi_ring"):
+            self.combo_aromatic.addItem("", val)
+        m_row3.addWidget(self.chk_multi_bonds)
+        m_row3.addWidget(self.lbl_aromatic)
+        m_row3.addWidget(self.combo_aromatic, 1)
+        mol_v.addLayout(m_row3)
+
+        m_row4 = QtWidgets.QHBoxLayout()
+        self.chk_cpk_colors = QtWidgets.QCheckBox()
+        self.btn_carbon_color = QtWidgets.QPushButton()
+        self.btn_carbon_color.setFixedWidth(74)
+        self.btn_carbon_color.clicked.connect(
+            lambda: self._pick_inline_color("carbon", self.btn_carbon_color)
+        )
+        self.btn_pi_color = QtWidgets.QPushButton()
+        self.btn_pi_color.setFixedWidth(74)
+        self.btn_pi_color.clicked.connect(
+            lambda: self._pick_inline_color("pi", self.btn_pi_color)
+        )
+        m_row4.addWidget(self.chk_cpk_colors, 1)
+        m_row4.addWidget(self.btn_carbon_color)
+        m_row4.addWidget(self.btn_pi_color)
+        mol_v.addLayout(m_row4)
+
+        self.btn_build_mol = QtWidgets.QPushButton()
+        self.btn_build_mol.setMinimumHeight(34)
+        self.btn_build_mol.clicked.connect(self._build_molecule)
+        mol_v.addWidget(self.btn_build_mol)
+        self.tab_builder.addTab(tab_mol, "")
+
+        step3_v.addWidget(self.tab_builder)
         right_col.addWidget(self.box_fuse)
 
         # Right Column: Step 4 Native 3MF Engine
@@ -410,7 +577,14 @@ class Protein3MFTool(ToolInstance):
 
         self.box_strat.setTitle(self._tr("box_strat"))
         self.lbl_strategy.setText(self._tr("lbl_strategy"))
-        strat_keys = ("strat_strict_neighbor_entity", "strat_entity_graph", "strat_entity_shades", "strat_graph")
+        strat_keys = (
+            "strat_strict_neighbor_entity",
+            "strat_entity_graph",
+            "strat_entity_shades",
+            "strat_graph",
+            "strat_secondary_structure",
+            "strat_plddt_confidence",
+        )
         self.combo_strategy.blockSignals(True)
         for i, sk in enumerate(strat_keys):
             self.combo_strategy.setItemText(i, self._tr(sk))
@@ -428,6 +602,10 @@ class Protein3MFTool(ToolInstance):
                 pass
 
         self.box_fuse.setTitle(self._tr("box_fuse"))
+        self.tab_builder.setTabText(0, self._tr("tab_surface"))
+        self.tab_builder.setTabText(1, self._tr("tab_cartoon"))
+        self.tab_builder.setTabText(2, self._tr("tab_molecule"))
+
         self.lbl_probe.setText(self._tr("lbl_probe"))
         self.lbl_grid.setText(self._tr("lbl_grid"))
         self.lbl_zone.setText(self._tr("lbl_zone"))
@@ -435,6 +613,42 @@ class Protein3MFTool(ToolInstance):
         self.chk_auto_reproject.setText(self._tr("chk_auto_reproject"))
         self.btn_fuse.setText(self._tr("btn_fuse"))
         self.btn_proj_only.setText(self._tr("btn_reproject"))
+
+        self.lbl_c_width.setText(self._tr("lbl_c_width"))
+        self.lbl_c_thick.setText(self._tr("lbl_c_thick"))
+        self.lbl_c_coil.setText(self._tr("lbl_c_coil"))
+        self.lbl_hbond_mode.setText(self._tr("lbl_hbond_mode"))
+        self.combo_hbond.blockSignals(True)
+        for i, hk in enumerate(("hb_alpha_beta", "hb_beta_only", "hb_all", "hb_off")):
+            self.combo_hbond.setItemText(i, self._tr(hk))
+        self.combo_hbond.blockSignals(False)
+        self.lbl_strut_mm.setText(self._tr("lbl_strut_mm"))
+        self.btn_hb_color.setText(self._tr("btn_hb_color"))
+        self.chk_disulfide.setText(self._tr("chk_disulfide"))
+        self.btn_ss_color.setText(self._tr("btn_ss_color"))
+        self.chk_autostruts.setText(self._tr("chk_autostruts"))
+        self.chk_keep_ligands.setText(self._tr("chk_keep_ligands"))
+        self.btn_build_cartoon.setText(self._tr("btn_build_cartoon"))
+
+        self.lbl_mol_style.setText(self._tr("lbl_mol_style"))
+        self.combo_mol_style.blockSignals(True)
+        for i, mk in enumerate(("mol_ball_stick", "mol_stick", "mol_vdw")):
+            self.combo_mol_style.setItemText(i, self._tr(mk))
+        self.combo_mol_style.blockSignals(False)
+        self.chk_keep_h.setText(self._tr("chk_keep_h"))
+        self.lbl_atom_scale.setText(self._tr("lbl_atom_scale"))
+        self.lbl_h_scale.setText(self._tr("lbl_h_scale"))
+        self.lbl_bond_r.setText(self._tr("lbl_bond_r"))
+        self.chk_multi_bonds.setText(self._tr("chk_multi_bonds"))
+        self.lbl_aromatic.setText(self._tr("lbl_aromatic"))
+        self.combo_aromatic.blockSignals(True)
+        for i, ak in enumerate(("aro_kekule", "aro_pi_ring")):
+            self.combo_aromatic.setItemText(i, self._tr(ak))
+        self.combo_aromatic.blockSignals(False)
+        self.chk_cpk_colors.setText(self._tr("chk_cpk_colors"))
+        self.btn_carbon_color.setText(self._tr("btn_carbon_color"))
+        self.btn_pi_color.setText(self._tr("btn_pi_color"))
+        self.btn_build_mol.setText(self._tr("btn_build_mol"))
 
         self.box_export.setTitle(self._tr("box_export"))
         self.radio_longest_edge.setText(self._tr("radio_longest_edge"))
@@ -500,6 +714,21 @@ class Protein3MFTool(ToolInstance):
             f"background-color: {hex_c}; color: {text_color}; "
             "font-weight: bold; border-radius: 4px; border: 1px solid #555;"
         )
+
+    def _pick_inline_color(self, key, btn):
+        cur = QtGui.QColor(self._inline_colors[key])
+        col = QtWidgets.QColorDialog.getColor(cur, self.tool_window.ui_area, btn.text())
+        if col.isValid():
+            hex_c = col.name().upper()
+            self._inline_colors[key] = hex_c
+            self._style_swatch(btn, hex_c)
+            self._persist_current_state()
+
+    def _refresh_inline_swatches(self):
+        self._style_swatch(self.btn_hb_color, self._inline_colors["hbond"])
+        self._style_swatch(self.btn_ss_color, self._inline_colors["disulfide"])
+        self._style_swatch(self.btn_carbon_color, self._inline_colors["carbon"])
+        self._style_swatch(self.btn_pi_color, self._inline_colors["pi"])
 
     def _pick_color(self, idx):
         cur = QtGui.QColor(self.current_colors[idx])
@@ -571,6 +800,36 @@ class Protein3MFTool(ToolInstance):
             self.chk_clean_lig.setChecked(bool(p.get("clean_lig", True)))
             self.chk_auto_reproject.setChecked(bool(p.get("auto_reproject", False)))
 
+            self.tab_builder.setCurrentIndex(max(0, min(2, int(p.get("build_tab_idx", 0)))))
+            self.spin_c_width.setValue(float(p.get("cartoon_width", 2.6)))
+            self.spin_c_thick.setValue(float(p.get("cartoon_thickness", 1.3)))
+            self.spin_c_coil.setValue(float(p.get("cartoon_coil_d", 1.5)))
+            hb_idx = self.combo_hbond.findData(p.get("hbond_mode", "alpha_beta"))
+            if hb_idx >= 0:
+                self.combo_hbond.setCurrentIndex(hb_idx)
+            self.spin_hbond_mm.setValue(float(p.get("hbond_mm", 1.4)))
+            self._inline_colors["hbond"] = str(p.get("hbond_color", "#EFECE6"))
+            self.chk_disulfide.setChecked(bool(p.get("enable_disulfide", True)))
+            self._inline_colors["disulfide"] = str(p.get("disulfide_color", "#FACC15"))
+            self.chk_autostruts.setChecked(bool(p.get("enable_autostruts", True)))
+            self.chk_keep_ligands.setChecked(bool(p.get("keep_ligands", True)))
+
+            ms_idx = self.combo_mol_style.findData(p.get("mol_style", "ball_stick"))
+            if ms_idx >= 0:
+                self.combo_mol_style.setCurrentIndex(ms_idx)
+            self.chk_keep_h.setChecked(bool(p.get("mol_keep_h", True)))
+            self.spin_atom_scale.setValue(float(p.get("mol_atom_scale", 0.45)))
+            self.spin_h_scale.setValue(float(p.get("mol_h_scale", 0.35)))
+            self.spin_bond_r.setValue(float(p.get("mol_bond_r", 0.26)))
+            self.chk_multi_bonds.setChecked(bool(p.get("mol_multi_bonds", True)))
+            ar_idx = self.combo_aromatic.findData(p.get("mol_aromatic_mode", "kekule"))
+            if ar_idx >= 0:
+                self.combo_aromatic.setCurrentIndex(ar_idx)
+            self.chk_cpk_colors.setChecked(bool(p.get("mol_apply_cpk", True)))
+            self._inline_colors["carbon"] = str(p.get("mol_carbon_hex", "#6C757D"))
+            self._inline_colors["pi"] = str(p.get("mol_pi_hex", "#E8C56E"))
+            self._refresh_inline_swatches()
+
             if p.get("export_longest_edge", True):
                 self.radio_longest_edge.setChecked(True)
             else:
@@ -612,6 +871,27 @@ class Protein3MFTool(ToolInstance):
             "zone": round(float(self.spin_zone.value()), 1),
             "clean_lig": bool(self.chk_clean_lig.isChecked()),
             "auto_reproject": bool(self.chk_auto_reproject.isChecked()),
+            "build_tab_idx": int(self.tab_builder.currentIndex()),
+            "cartoon_width": round(float(self.spin_c_width.value()), 2),
+            "cartoon_thickness": round(float(self.spin_c_thick.value()), 2),
+            "cartoon_coil_d": round(float(self.spin_c_coil.value()), 2),
+            "hbond_mode": self.combo_hbond.currentData() or "alpha_beta",
+            "hbond_mm": round(float(self.spin_hbond_mm.value()), 2),
+            "hbond_color": self._inline_colors["hbond"],
+            "enable_disulfide": bool(self.chk_disulfide.isChecked()),
+            "disulfide_color": self._inline_colors["disulfide"],
+            "enable_autostruts": bool(self.chk_autostruts.isChecked()),
+            "keep_ligands": bool(self.chk_keep_ligands.isChecked()),
+            "mol_style": self.combo_mol_style.currentData() or "ball_stick",
+            "mol_keep_h": bool(self.chk_keep_h.isChecked()),
+            "mol_atom_scale": round(float(self.spin_atom_scale.value()), 2),
+            "mol_h_scale": round(float(self.spin_h_scale.value()), 2),
+            "mol_bond_r": round(float(self.spin_bond_r.value()), 2),
+            "mol_multi_bonds": bool(self.chk_multi_bonds.isChecked()),
+            "mol_aromatic_mode": self.combo_aromatic.currentData() or "kekule",
+            "mol_apply_cpk": bool(self.chk_cpk_colors.isChecked()),
+            "mol_carbon_hex": self._inline_colors["carbon"],
+            "mol_pi_hex": self._inline_colors["pi"],
             "export_longest_edge": bool(self.radio_longest_edge.isChecked()),
             "export_size_mm": round(float(self.spin_size_mm.value()), 2),
             "export_scale": round(float(self.spin_scale.value()), 3),
@@ -630,15 +910,24 @@ class Protein3MFTool(ToolInstance):
     def _connect_persistence_signals(self):
         for w in (
             self.spin_dist, self.spin_probe, self.spin_grid, self.spin_zone,
+            self.spin_c_width, self.spin_c_thick, self.spin_c_coil, self.spin_hbond_mm,
+            self.spin_atom_scale, self.spin_h_scale, self.spin_bond_r,
             self.spin_size_mm, self.spin_scale, self.spin_smooth_mm, self.spin_merge_count,
         ):
             w.valueChanged.connect(self._persist_current_state)
-        for cb in (self.combo_strategy, self.combo_parts, self.combo_slicer):
+        for cb in (
+            self.combo_strategy, self.combo_hbond, self.combo_mol_style,
+            self.combo_aromatic, self.combo_parts, self.combo_slicer,
+        ):
             cb.currentIndexChanged.connect(self._persist_current_state)
+        self.tab_builder.currentChanged.connect(self._persist_current_state)
         for chk in (
-            self.chk_clean_lig, self.chk_auto_reproject, self.radio_longest_edge,
-            self.radio_scale, self.chk_smooth, self.chk_carry_colors,
-            self.chk_merge_colors, self.chk_snap_palette, self.chk_print_check,
+            self.chk_clean_lig, self.chk_auto_reproject, self.chk_disulfide,
+            self.chk_autostruts, self.chk_keep_ligands, self.chk_keep_h,
+            self.chk_multi_bonds, self.chk_cpk_colors,
+            self.radio_longest_edge, self.radio_scale, self.chk_smooth,
+            self.chk_carry_colors, self.chk_merge_colors, self.chk_snap_palette,
+            self.chk_print_check,
         ):
             chk.toggled.connect(self._persist_current_state)
         self.edit_export_dir.editingFinished.connect(self._persist_current_state)
@@ -818,10 +1107,14 @@ class Protein3MFTool(ToolInstance):
         structs = all_atomic_structures(self.session)
         if not structs or not self.current_colors:
             return
+        strategy = self.combo_strategy.currentData()
+        if strategy in RESIDUE_STRATEGIES:
+            self.lbl_color_stats.setText(self._tr("stats_empty"))
+            return
         chain_hex, _ = smart_color_chains(
             structs[0],
             self.current_colors,
-            strategy=self.combo_strategy.currentData(),
+            strategy=strategy,
             contact_dist=float(self.spin_dist.value()),
         )
         self._update_color_stats_label(chain_hex, mode="preview")
@@ -867,6 +1160,20 @@ class Protein3MFTool(ToolInstance):
 
         struct_obj = structs[0]
         mid = struct_obj.id_string
+        strategy = self.combo_strategy.currentData()
+        if strategy in RESIDUE_STRATEGIES:
+            counts = apply_residue_coloring(self.session, struct_obj, self.current_colors, strategy=strategy)
+            self._reproject_surfaces(struct_obj)
+            self.lbl_status.setText(
+                self._tr(
+                    "status_res_colored",
+                    strat=self._tr(f"strat_{strategy}"),
+                    n_res=sum(counts.values()),
+                    n_colors=len(counts),
+                )
+            )
+            return True
+
         seed = None
         if shuffle:
             self._seed_counter += 1
@@ -875,7 +1182,7 @@ class Protein3MFTool(ToolInstance):
         chain_hex, (valid_chains, groups) = smart_color_chains(
             struct_obj,
             self.current_colors,
-            strategy=self.combo_strategy.currentData(),
+            strategy=strategy,
             contact_dist=float(self.spin_dist.value()),
             shuffle_seed=seed,
         )
@@ -919,6 +1226,7 @@ class Protein3MFTool(ToolInstance):
         QtWidgets.QApplication.processEvents()
 
         try:
+            clear_print_helper_models(self.session, prefixes=("Print_",))
             if self.chk_clean_lig.isChecked():
                 run(self.session, f"delete #{mid} & (solvent | ligand)", log=False)
                 for child in struct_obj.child_models():
@@ -942,6 +1250,84 @@ class Protein3MFTool(ToolInstance):
                 log=False,
             )
             self.lbl_status.setText(self._tr("status_fuse_ok", surf_id=surf_id))
+            return True
+        except Exception as e:
+            self.lbl_status.setText(self._tr("status_fuse_err", err=e))
+            QtWidgets.QMessageBox.critical(self.tool_window.ui_area, self._tr("err_fuse_title"), str(e))
+            return False
+
+    def _build_cartoon(self):
+        structs = all_atomic_structures(self.session)
+        if not structs:
+            QtWidgets.QMessageBox.warning(self.tool_window.ui_area, self._tr("warn_title"), self._tr("warn_no_struct"))
+            return False
+
+        self.lbl_status.setText(self._tr("status_cartoon_busy"))
+        QtWidgets.QApplication.processEvents()
+        try:
+            longest = float(self.spin_size_mm.value()) if self.radio_longest_edge.isChecked() else 120.0
+            res = build_printable_cartoon(
+                self.session,
+                structs[0],
+                width=float(self.spin_c_width.value()),
+                thickness=float(self.spin_c_thick.value()),
+                coil_diam=float(self.spin_c_coil.value()),
+                hbond_mode=self.combo_hbond.currentData() or "alpha_beta",
+                strut_mm=float(self.spin_hbond_mm.value()),
+                hbond_color=self._inline_colors["hbond"],
+                enable_disulfide=bool(self.chk_disulfide.isChecked()),
+                disulfide_color=self._inline_colors["disulfide"],
+                enable_autostruts=bool(self.chk_autostruts.isChecked()),
+                keep_ligands=bool(self.chk_keep_ligands.isChecked()),
+                target_longest_edge_mm=longest,
+            )
+            self.lbl_status.setText(
+                self._tr(
+                    "status_cartoon_ok",
+                    hb=res["n_hbonds"],
+                    ss=res["n_disulfides"],
+                    st=res["n_autostruts"],
+                )
+            )
+            return True
+        except Exception as e:
+            self.lbl_status.setText(self._tr("status_fuse_err", err=e))
+            QtWidgets.QMessageBox.critical(self.tool_window.ui_area, self._tr("err_fuse_title"), str(e))
+            return False
+
+    def _build_molecule(self):
+        structs = all_atomic_structures(self.session)
+        if not structs:
+            QtWidgets.QMessageBox.warning(self.tool_window.ui_area, self._tr("warn_title"), self._tr("warn_no_struct"))
+            return False
+
+        self.lbl_status.setText(self._tr("status_mol_busy"))
+        QtWidgets.QApplication.processEvents()
+        try:
+            res = build_printable_molecule(
+                self.session,
+                structs[0],
+                style=self.combo_mol_style.currentData() or "ball_stick",
+                keep_hydrogens=bool(self.chk_keep_h.isChecked()),
+                atom_scale=float(self.spin_atom_scale.value()),
+                h_scale=float(self.spin_h_scale.value()),
+                bond_radius=float(self.spin_bond_r.value()),
+                show_multi_bonds=bool(self.chk_multi_bonds.isChecked()),
+                aromatic_mode=self.combo_aromatic.currentData() or "kekule",
+                apply_cpk=bool(self.chk_cpk_colors.isChecked()),
+                carbon_hex=self._inline_colors["carbon"],
+                pi_ring_hex=self._inline_colors["pi"],
+            )
+            self.lbl_status.setText(
+                self._tr(
+                    "status_mol_ok",
+                    n_atoms=res["n_atoms"],
+                    n_bonds=res["n_bonds"],
+                    nd=res["n_double"],
+                    nt=res["n_triple"],
+                    na=res["n_aromatic_rings"],
+                )
+            )
             return True
         except Exception as e:
             self.lbl_status.setText(self._tr("status_fuse_err", err=e))
@@ -1026,10 +1412,20 @@ class Protein3MFTool(ToolInstance):
             if not structs:
                 QtWidgets.QMessageBox.warning(self.tool_window.ui_area, self._tr("warn_title"), self._tr("warn_no_struct"))
                 return
-            if not self._apply_colors(shuffle=False):
-                return
-            if not self._fuse_and_project():
-                return
+            tab_idx = int(self.tab_builder.currentIndex())
+            if tab_idx == 2:
+                if not self._build_molecule():
+                    return
+            elif tab_idx == 1:
+                if not self._apply_colors(shuffle=False):
+                    return
+                if not self._build_cartoon():
+                    return
+            else:
+                if not self._apply_colors(shuffle=False):
+                    return
+                if not self._fuse_and_project():
+                    return
 
         self.lbl_status.setText(self._tr("status_export_busy"))
         QtWidgets.QApplication.processEvents()

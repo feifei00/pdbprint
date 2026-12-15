@@ -219,6 +219,14 @@ def analyze_printability(parts, lang="zh"):
     fits_p3c = bool(np.all(dims <= np.array(PRINTER_BEDS["P3C"])))
     watertight = boundary_edges == 0 and nonmanifold_edges == 0
 
+    all_rgb = np.vstack([p.tri_rgb for p in parts])
+    packed_c = (
+        (all_rgb[:, 0].astype(np.uint32) << 16)
+        | (all_rgb[:, 1].astype(np.uint32) << 8)
+        | all_rgb[:, 2].astype(np.uint32)
+    )
+    n_colors = int(len(np.unique(packed_c)))
+
     summary = {
         "ok": True,
         "parts": len(parts),
@@ -231,43 +239,41 @@ def analyze_printability(parts, lang="zh"):
         "boundary_edges": boundary_edges,
         "nonmanifold_edges": nonmanifold_edges,
         "shells": total_shells,
+        "n_colors": n_colors,
         "watertight": watertight,
         "fits_h3c": fits_h3c,
         "fits_p3c": fits_p3c,
     }
 
     if lang == "zh":
-        wt_txt = "<b style='color:#16A34A'>水密闭合 (Watertight)</b>" if watertight else (
-            f"<b style='color:#D97706'>存在开放边界/非流形边 (开放边: {boundary_edges}, 非流形边: {nonmanifold_edges})</b>"
-        )
-        shell_txt = (
-            f"{total_shells} 个" if total_shells == 1 else
-            f"<b style='color:#D97706'>{total_shells} 个独立外壳（注意悬空小碎片）</b>"
+        dfm_bed = "🟢 P3C/H3C 均适配" if fits_p3c else ("🟡 需路由至 H3C 大床" if fits_h3c else "🔴 超出 H3C 最大尺寸")
+        dfm_shell = "🟢 单一连通体" if total_shells == 1 else f"🟡 {total_shells} 个壳体（请确认已加支撑桥或按零件拆分）"
+        dfm_wt = "🟢 水密流形通过" if watertight else f"🟡 开放边 {boundary_edges} / 非流形 {nonmanifold_edges}"
+        dfm_col = (
+            f"🟢 {n_colors} 色 (P3C 6+1 完美适配)" if n_colors <= 6
+            else (f"🟢 {n_colors} 色 (H3C 8+1 完美适配)" if n_colors <= 8 else f"🔴 {n_colors} 色超出 H3C 8色上限，建议合并颜色")
         )
         html = (
-            f"<b>[原生 3MF 可打印性检查]</b><br>"
-            f"• 包围盒尺寸: <b>{dims[0]:.1f} × {dims[1]:.1f} × {dims[2]:.1f} mm</b> "
-            f"(H3C 330×320×325: {'✅可放' if fits_h3c else '❌超限'} | "
-            f"P3C 256×256×260: {'✅可放' if fits_p3c else '❌超限'})<br>"
-            f"• 网格规模: {len(parts)} 个零件 · {total_verts:,} 顶点 · {total_tris:,} 三角面<br>"
-            f"• 表面积 / 体积 / 约计实心PLA重: {area_cm2:.1f} cm² · {vol_cm3:.1f} cm³ · ~{pla_g:.1f} g<br>"
-            f"• 拓扑状态: {wt_txt} · 连通外壳: {shell_txt}"
+            f"<b>[原生 3MF DFM-01~06 体检报告]</b><br>"
+            f"• <b>DFM 尺寸匹配</b>: {dims[0]:.1f} × {dims[1]:.1f} × {dims[2]:.1f} mm — {dfm_bed}<br>"
+            f"• <b>DFM 连通孤岛</b>: {len(parts)} 零件 · {total_verts:,} 顶点 · {total_tris:,} 面 — {dfm_shell}<br>"
+            f"• <b>DFM 色槽通道</b>: {dfm_col}<br>"
+            f"• <b>DFM 水密门禁</b>: {dfm_wt} · 表面积 {area_cm2:.1f} cm² · 体积 {vol_cm3:.1f} cm³ (~{pla_g:.1f} g PLA)"
         )
     else:
-        wt_txt = "<b style='color:#16A34A'>Watertight</b>" if watertight else (
-            f"<b style='color:#D97706'>Open/Non-manifold edges (boundary: {boundary_edges}, non-manifold: {nonmanifold_edges})</b>"
-        )
-        shell_txt = (
-            "1 shell" if total_shells == 1 else
-            f"<b style='color:#D97706'>{total_shells} disconnected shells (check floating parts)</b>"
+        dfm_bed = "GREEN (Fits P3C & H3C)" if fits_p3c else ("YELLOW (Route to H3C)" if fits_h3c else "RED (Exceeds H3C)")
+        dfm_shell = "GREEN (Single connected mesh)" if total_shells == 1 else f"YELLOW ({total_shells} shells - verify struts/parts)"
+        dfm_wt = "GREEN (Watertight manifold)" if watertight else f"YELLOW (open edges: {boundary_edges}, non-manifold: {nonmanifold_edges})"
+        dfm_col = (
+            f"GREEN ({n_colors} colors, fits P3C 6+1)" if n_colors <= 6
+            else (f"GREEN ({n_colors} colors, fits H3C 8+1)" if n_colors <= 8 else f"RED ({n_colors} colors exceeds H3C 8-color limit)")
         )
         html = (
-            f"<b>[Native 3MF Printability Report]</b><br>"
-            f"• Bounding Box: <b>{dims[0]:.1f} × {dims[1]:.1f} × {dims[2]:.1f} mm</b> "
-            f"(H3C: {'OK' if fits_h3c else 'TOO LARGE'} | P3C: {'OK' if fits_p3c else 'TOO LARGE'})<br>"
-            f"• Mesh Stats: {len(parts)} part(s) · {total_verts:,} vertices · {total_tris:,} triangles<br>"
-            f"• Area / Volume / Est. Solid PLA: {area_cm2:.1f} cm² · {vol_cm3:.1f} cm³ · ~{pla_g:.1f} g<br>"
-            f"• Topology: {wt_txt} · Connected Shells: {shell_txt}"
+            f"<b>[Native 3MF DFM-01..06 Printability Report]</b><br>"
+            f"• <b>DFM Bed Fit</b>: {dims[0]:.1f} × {dims[1]:.1f} × {dims[2]:.1f} mm — {dfm_bed}<br>"
+            f"• <b>DFM Shells</b>: {len(parts)} part(s) · {total_verts:,} verts · {total_tris:,} tris — {dfm_shell}<br>"
+            f"• <b>DFM Color Pool</b>: {dfm_col}<br>"
+            f"• <b>DFM Manifold Gate</b>: {dfm_wt} · Area {area_cm2:.1f} cm² · Vol {vol_cm3:.1f} cm³ (~{pla_g:.1f} g PLA)"
         )
 
     summary["html"] = html

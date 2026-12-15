@@ -1,0 +1,274 @@
+"""Printable Cartoon ribbon builder with H-bond, Disulfide, and Auto-Strut reinforcements."""
+
+import numpy as np
+from chimerax.core.commands import run
+from scipy.sparse import csr_matrix
+from scipy.sparse.csgraph import minimum_spanning_tree
+from scipy.spatial import cKDTree
+
+from .geom_primitives import attach_colored_surface, hex_to_rgba, make_cylinder, make_sphere
+
+
+def clear_print_helper_models(session, prefixes=("Print_",)):
+    """Remove previously generated Print_* reinforcement or molecule surfaces."""
+    to_close = [
+        m for m in session.models.list()
+        if any((getattr(m, "name", "") or "").startswith(pfx) for pfx in prefixes)
+    ]
+    if to_close:
+        session.models.close(to_close)
+
+
+def _angstrom_per_mm(struct_obj, target_longest_edge_mm=120.0):
+    coords = np.asarray([a.coord for a in struct_obj.atoms], dtype=np.float64)
+    if len(coords) == 0:
+        return 1.0
+    extent = float(np.max(coords.max(axis=0) - coords.min(axis=0)))
+    scale_mm_per_a = float(target_longest_edge_mm or 120.0) / max(extent, 1.0)
+    return 1.0 / scale_mm_per_a
+
+
+def _backbone_atom(res, atom_name):
+    for a in res.atoms:
+        if a.name == atom_name:
+            return a
+    return None
+
+
+def _detect_hbond_pairs(struct_obj, hbond_mode="alpha_beta"):
+    """Detect backbone N-O hydrogen bonds (2.5-3.5 A) filtered by secondary structure."""
+    if hbond_mode == "off":
+        return []
+
+    residues = [r for r in struct_obj.residues if r is not None and r.polymer_type == 1]
+    n_pts, n_res = [], []
+    o_pts, o_res = [], []
+
+    for r in residues:
+        an = _backbone_atom(r, "N")
+        ao = _backbone_atom(r, "O")
+        aca = _backbone_atom(r, "CA")
+        if aca is None:
+            continue
+        if an is not None:
+            n_pts.append(an.coord)
+            n_res.append(r)
+        if ao is not None:
+            o_pts.append(ao.coord)
+            o_res.append(r)
+
+    if not n_pts or not o_pts:
+        return []
+
+    n_arr = np.asarray(n_pts, dtype=np.float64)
+    o_arr = np.asarray(o_pts, dtype=np.float64)
+    tree_o = cKDTree(o_arr)
+    neighbors = tree_o.query_ball_point(n_arr, r=3.55)
+
+    seen_pairs = set()
+    ca_pairs = []
+
+    for i, j_list in enumerate(neighbors):
+        ri = n_res[i]
+        ci = _backbone_atom(ri, "CA")
+        for j in j_list:
+            rj = o_res[j]
+            if ri is rj:
+                continue
+            if ri.chain_id == rj.chain_id and abs(int(ri.number) - int(rj.number)) < 3:
+                continue
+
+            if hbond_mode == "alpha_beta":
+                if not ((ri.is_helix or ri.is_strand) and (rj.is_helix or rj.is_strand)):
+                    continue
+            elif hbond_mode == "beta_only":
+                if not (ri.is_strand and rj.is_strand):
+                    continue
+
+            d_no = float(np.linalg.norm(n_arr[i] - o_arr[j]))
+            if not (2.4 <= d_no <= 3.55):
+                continue
+
+            cj = _backbone_atom(rj, "CA")
+            if cj is None:
+                continue
+            key = tuple(sorted((id(ri), id(rj))))
+            if key in seen_pairs:
+                continue
+            seen_pairs.add(key)
+            ca_pairs.append((ci.coord, cj.coord))
+
+    return ca_pairs
+
+
+def _detect_disulfide_pairs(struct_obj):
+    """Detect CYS SG-SG disulfide bridges (1.65 - 2.55 A) and return [(CA1, SG1, SG2, CA2), ...]."""
+    sg_atoms = [
+        a for a in struct_obj.atoms
+        if a.name == "SG" and a.residue is not None and a.residue.name == "CYS"
+    ]
+    if len(sg_atoms) < 2:
+        return []
+
+    pts = np.asarray([a.coord for a in sg_atoms], dtype=np.float64)
+    tree = cKDTree(pts)
+    pairs = []
+    for i, j in tree.query_pairs(r=2.55):
+        d = float(np.linalg.norm(pts[i] - pts[j]))
+        if d < 1.65:
+            continue
+        r1, r2 = sg_atoms[i].residue, sg_atoms[j].residue
+        ca1 = _backbone_atom(r1, "CA") or sg_atoms[i]
+        ca2 = _backbone_atom(r2, "CA") or sg_atoms[j]
+        pairs.append((ca1.coord, pts[i], pts[j], ca2.coord))
+    return pairs
+
+
+def _detect_autostruts(struct_obj, keep_ligands=True):
+    """
+    Use Minimum Spanning Tree across chains (and kept ligands) to bridge any disconnected
+    or long-gap components with solid struts.
+    """
+    components = []
+    for ch in struct_obj.chains:
+        poly_pts = [
+            a.coord
+            for r in ch.residues
+            if r is not None and r.polymer_type > 0
+            for a in r.atoms
+            if a.element.name != "H"
+        ]
+        if len(poly_pts) >= 5:
+            components.append(("chain", ch.chain_id, np.asarray(poly_pts, dtype=np.float64)))
+
+    if keep_ligands:
+        # Group non-water ligand residues into separate spatial components
+        for r in struct_obj.residues:
+            if r is None or r.polymer_type > 0 or (r.name or "").upper() in ("HOH", "WAT", "DOD", "H2O"):
+                continue
+            l_pts = [a.coord for a in r.atoms if a.element.name != "H"]
+            if len(l_pts) >= 4:
+                components.append(("ligand", f"{r.chain_id}:{r.name}:{r.number}", np.asarray(l_pts, dtype=np.float64)))
+
+    n = len(components)
+    if n < 2:
+        return []
+
+    trees = [cKDTree(c[2]) for c in components]
+    dist_mat = np.zeros((n, n), dtype=np.float64)
+    closest_pts = {}
+
+    for i in range(n):
+        for j in range(i + 1, n):
+            dists, idxs = trees[j].query(components[i][2])
+            k_min = int(np.argmin(dists))
+            d_min = float(dists[k_min])
+            # Slight eps so MST includes edges even if touching
+            dist_mat[i, j] = dist_mat[j, i] = max(d_min, 0.01)
+            p_i = components[i][2][k_min]
+            p_j = components[j][2][int(idxs[k_min])]
+            closest_pts[(i, j)] = (p_i, p_j, d_min)
+
+    mst = minimum_spanning_tree(csr_matrix(dist_mat)).tocoo()
+    struts = []
+    for i, j in zip(mst.row.tolist(), mst.col.tolist()):
+        a, b = (i, j) if i < j else (j, i)
+        p_i, p_j, d_min = closest_pts[(a, b)]
+        is_lig = components[a][0] == "ligand" or components[b][0] == "ligand"
+        if is_lig or d_min > 3.5:
+            struts.append((p_i, p_j))
+    return struts
+
+
+def build_printable_cartoon(
+    session,
+    struct_obj,
+    width=2.6,
+    thickness=1.3,
+    coil_diam=1.5,
+    hbond_mode="alpha_beta",
+    strut_mm=1.4,
+    hbond_color="#EFECE6",
+    enable_disulfide=True,
+    disulfide_color="#FACC15",
+    enable_autostruts=True,
+    strut_color="#94A3B8",
+    keep_ligands=True,
+    target_longest_edge_mm=120.0,
+):
+    """Apply print-thickened cartoon style and add watertight H-bond, Disulfide, and Auto-Strut meshes."""
+    mid = struct_obj.id_string
+    clear_print_helper_models(session, prefixes=("Print_",))
+
+    run(session, f"delete #{mid} & solvent", log=False)
+    if not keep_ligands:
+        run(session, f"delete #{mid} & ligand", log=False)
+
+    # Close any prior molecular surfaces so cartoon isn't buried inside
+    run(session, f"surface close #{mid}", log=False)
+    run(session, f"hide #{mid} atoms", log=False)
+    run(session, f"cartoon #{mid}", log=False)
+    run(
+        session,
+        f"cartoon style #{mid} width {width:.2f} thickness {thickness:.2f} xsection oval arrows true",
+        log=False,
+    )
+    run(
+        session,
+        f"cartoon style #{mid} & coil width {coil_diam:.2f} thickness {coil_diam:.2f} xsection round",
+        log=False,
+    )
+
+    if keep_ligands:
+        run(session, f"show #{mid} & ligand atoms", log=False)
+        run(session, f"style #{mid} & ligand stick", log=False)
+
+    a_per_mm = _angstrom_per_mm(struct_obj, target_longest_edge_mm=target_longest_edge_mm)
+    strut_rad_a = max(0.32, 0.5 * float(strut_mm) * a_per_mm)
+
+    # 1. Hydrogen bond struts
+    hb_pairs = _detect_hbond_pairs(struct_obj, hbond_mode=hbond_mode)
+    hb_chunks = []
+    hb_rgba = hex_to_rgba(hbond_color)
+    for p1, p2 in hb_pairs:
+        cyl = make_cylinder(p1, p2, radius=strut_rad_a, segments=10, extend=0.4)
+        if cyl is not None:
+            hb_chunks.append((*cyl, hb_rgba))
+    if hb_chunks:
+        attach_colored_surface(session, "Print_HBonds", hb_chunks, parent_model=struct_obj)
+
+    # 2. Disulfide bonds
+    ss_pairs = _detect_disulfide_pairs(struct_obj) if enable_disulfide else []
+    ss_chunks = []
+    ss_rgba = hex_to_rgba(disulfide_color)
+    ss_rad = strut_rad_a * 1.15
+    for ca1, sg1, sg2, ca2 in ss_pairs:
+        for p_a, p_b in ((ca1, sg1), (sg1, sg2), (sg2, ca2)):
+            cyl = make_cylinder(p_a, p_b, radius=ss_rad, segments=12, extend=0.2)
+            if cyl is not None:
+                ss_chunks.append((*cyl, ss_rgba))
+        for joint in (sg1, sg2):
+            sph = make_sphere(joint, radius=ss_rad * 1.18, lat_seg=8, lon_seg=12)
+            if sph is not None:
+                ss_chunks.append((*sph, ss_rgba))
+    if ss_chunks:
+        attach_colored_surface(session, "Print_Disulfides", ss_chunks, parent_model=struct_obj)
+
+    # 3. Auto-Struts for floating chains / ligands
+    auto_pairs = _detect_autostruts(struct_obj, keep_ligands=keep_ligands) if enable_autostruts else []
+    auto_chunks = []
+    auto_rgba = hex_to_rgba(strut_color)
+    auto_rad = strut_rad_a * 1.15
+    for p1, p2 in auto_pairs:
+        cyl = make_cylinder(p1, p2, radius=auto_rad, segments=12, extend=0.5)
+        if cyl is not None:
+            auto_chunks.append((*cyl, auto_rgba))
+    if auto_chunks:
+        attach_colored_surface(session, "Print_AutoStruts", auto_chunks, parent_model=struct_obj)
+
+    return {
+        "n_hbonds": len(hb_pairs),
+        "n_disulfides": len(ss_pairs),
+        "n_autostruts": len(auto_pairs),
+        "strut_radius_A": round(strut_rad_a, 3),
+    }
