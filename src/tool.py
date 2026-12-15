@@ -1,0 +1,1066 @@
+"""ChimeraX ToolInstance UI for Protein Multi-Color 3D Print Studio (Native 3MF Engine)."""
+
+import json
+import os
+import random
+import time
+from collections import defaultdict
+
+from chimerax.atomic import all_atomic_structures
+from chimerax.core.commands import run
+from chimerax.core.tools import ToolInstance
+from chimerax.ui import MainToolWindow
+
+try:
+    from Qt import QtWidgets, QtCore, QtGui
+except ImportError:
+    from PyQt6 import QtWidgets, QtCore, QtGui
+
+from .color_quant import analyze_color_cost, apply_color_quantization
+from .coloring import analyze_structure_chains, smart_color_chains
+from .export_3mf import export_parts_to_3mf
+from .i18n import I18N
+from .mesh_extract import extract_scene_parts
+from .mesh_ops import analyze_printability, process_parts
+from .prefs import (
+    CONFIG_DIR,
+    DEFAULT_UI_PREFS,
+    load_palettes,
+    load_ui_prefs,
+    save_palettes,
+    save_ui_prefs,
+)
+
+
+class Protein3MFTool(ToolInstance):
+    SESSION_ENDURING = False
+    SESSION_SAVE = False
+
+    def __init__(self, session, tool_name):
+        super().__init__(session, tool_name)
+        self.display_name = "Protein 3MF Studio"
+        self.prefs = load_ui_prefs()
+        self.lang = self.prefs.get("lang", "zh")
+        self.palettes = load_palettes()
+        self.current_colors = []
+        self.color_buttons = []
+        self._seed_counter = 0
+        self._last_stats_mode = None
+        self._last_group_view = None
+        self._current_chain_hex = {}
+        self._loading_prefs = True
+
+        self.tool_window = MainToolWindow(self)
+        self._build_ui(self.tool_window.ui_area)
+        self._apply_language(self.lang, save_pref=False)
+        self._refresh_combo(select_name=self.prefs.get("palette_name"))
+        self._restore_state_from_prefs()
+        self._connect_persistence_signals()
+        self._loading_prefs = False
+        self.tool_window.manage(None)
+
+    def delete(self):
+        try:
+            self._persist_current_state()
+        except Exception:
+            pass
+        if hasattr(self, "tool_window") and self.tool_window is not None:
+            self.tool_window.cleanup()
+        super().delete()
+
+    def _tr(self, key, **kw):
+        text = I18N.get(self.lang, I18N["zh"]).get(key, key)
+        return text.format(**kw) if kw else text
+
+    def _build_ui(self, parent):
+        parent.setMinimumWidth(930)
+        root_layout = QtWidgets.QVBoxLayout(parent)
+
+        # Header + Language Switcher + Reset
+        header_row = QtWidgets.QHBoxLayout()
+        title_col = QtWidgets.QVBoxLayout()
+        title_col.setSpacing(2)
+        self.lbl_header_title = QtWidgets.QLabel()
+        self.lbl_header_title.setStyleSheet("font-size:15px; font-weight:bold;")
+        self.lbl_header_sub = QtWidgets.QLabel()
+        self.lbl_header_sub.setStyleSheet("font-size:11px; color:#64748B;")
+        title_col.addWidget(self.lbl_header_title)
+        title_col.addWidget(self.lbl_header_sub)
+        header_row.addLayout(title_col, 1)
+
+        self.lbl_lang = QtWidgets.QLabel()
+        self.combo_lang = QtWidgets.QComboBox()
+        self.combo_lang.addItem("中文 (简体)", "zh")
+        self.combo_lang.addItem("English", "en")
+        self.combo_lang.setCurrentIndex(0 if self.lang == "zh" else 1)
+        self.combo_lang.currentIndexChanged.connect(self._on_language_changed)
+        self.btn_reset = QtWidgets.QPushButton()
+        self.btn_reset.clicked.connect(self._reset_defaults)
+        header_row.addWidget(self.lbl_lang)
+        header_row.addWidget(self.combo_lang)
+        header_row.addWidget(self.btn_reset)
+        root_layout.addLayout(header_row)
+
+        cols_layout = QtWidgets.QHBoxLayout()
+        left_col = QtWidgets.QVBoxLayout()
+        right_col = QtWidgets.QVBoxLayout()
+        cols_layout.addLayout(left_col, 1)
+        cols_layout.addLayout(right_col, 1)
+        root_layout.addLayout(cols_layout, 1)
+
+        # Left Column: Presets
+        self.box_preset = QtWidgets.QGroupBox()
+        v1 = QtWidgets.QVBoxLayout(self.box_preset)
+        r1 = QtWidgets.QHBoxLayout()
+        self.lbl_scheme = QtWidgets.QLabel()
+        self.combo_name = QtWidgets.QComboBox()
+        self.combo_name.currentTextChanged.connect(self._on_select_palette)
+        r1.addWidget(self.lbl_scheme)
+        r1.addWidget(self.combo_name, 1)
+        v1.addLayout(r1)
+
+        r2 = QtWidgets.QHBoxLayout()
+        self.preset_btns = {}
+        for key, slot in (
+            ("btn_save", self._save_current),
+            ("btn_save_as", self._save_as),
+            ("btn_rename", self._rename),
+            ("btn_delete", self._delete),
+            ("btn_import", self._import),
+            ("btn_export", self._export),
+        ):
+            btn = QtWidgets.QPushButton()
+            btn.clicked.connect(slot)
+            r2.addWidget(btn)
+            self.preset_btns[key] = btn
+        v1.addLayout(r2)
+        left_col.addWidget(self.box_preset)
+
+        # Left Column: Filament Swatches
+        self.box_colors = QtWidgets.QGroupBox()
+        v2 = QtWidgets.QVBoxLayout(self.box_colors)
+        top_bar = QtWidgets.QHBoxLayout()
+        self.lbl_color_count = QtWidgets.QLabel()
+        self.spin_count = QtWidgets.QSpinBox()
+        self.spin_count.setRange(2, 15)
+        self.spin_count.valueChanged.connect(self._on_count_changed)
+        top_bar.addWidget(self.lbl_color_count)
+        top_bar.addWidget(self.spin_count)
+        top_bar.addStretch()
+
+        self.lbl_contact_dist = QtWidgets.QLabel()
+        self.spin_dist = QtWidgets.QDoubleSpinBox()
+        self.spin_dist.setRange(3.0, 15.0)
+        self.spin_dist.setValue(7.0)
+        self.spin_dist.setSingleStep(1.0)
+        top_bar.addWidget(self.lbl_contact_dist)
+        top_bar.addWidget(self.spin_dist)
+        v2.addLayout(top_bar)
+
+        self.grid_widget = QtWidgets.QWidget()
+        self.grid_layout = QtWidgets.QGridLayout(self.grid_widget)
+        self.grid_layout.setContentsMargins(0, 6, 0, 6)
+        v2.addWidget(self.grid_widget)
+        left_col.addWidget(self.box_colors)
+
+        # Left Column: Step 1 Coloring Strategy
+        self.box_strat = QtWidgets.QGroupBox()
+        sv = QtWidgets.QVBoxLayout(self.box_strat)
+        s_row = QtWidgets.QHBoxLayout()
+        self.lbl_strategy = QtWidgets.QLabel()
+        self.combo_strategy = QtWidgets.QComboBox()
+        for data_val in ("strict_neighbor_entity", "entity_graph", "entity_shades", "graph"):
+            self.combo_strategy.addItem("", data_val)
+        self.combo_strategy.currentIndexChanged.connect(self._preview_strategy_stats)
+        s_row.addWidget(self.lbl_strategy)
+        s_row.addWidget(self.combo_strategy, 1)
+        sv.addLayout(s_row)
+
+        self.lbl_color_stats = QtWidgets.QLabel()
+        self.lbl_color_stats.setWordWrap(True)
+        self.lbl_color_stats.setStyleSheet(
+            "background:#1E293B; color:#38BDF8; padding:6px 8px; border-radius:5px; font-weight:bold;"
+        )
+        sv.addWidget(self.lbl_color_stats)
+
+        btn_row = QtWidgets.QHBoxLayout()
+        self.btn_apply_color = QtWidgets.QPushButton()
+        self.btn_apply_color.setMinimumHeight(34)
+        self.btn_shuffle = QtWidgets.QPushButton()
+        self.btn_shuffle.setMinimumHeight(34)
+        self.btn_scan_groups = QtWidgets.QPushButton()
+        self.btn_scan_groups.setMinimumHeight(34)
+        self.btn_apply_color.clicked.connect(lambda: self._apply_colors(shuffle=False))
+        self.btn_shuffle.clicked.connect(lambda: self._apply_colors(shuffle=True))
+        self.btn_scan_groups.clicked.connect(self._scan_groups_only)
+        btn_row.addWidget(self.btn_apply_color, 2)
+        btn_row.addWidget(self.btn_shuffle, 1)
+        btn_row.addWidget(self.btn_scan_groups, 1)
+        sv.addLayout(btn_row)
+        left_col.addWidget(self.box_strat)
+
+        # Left Column: Step 2 Manual Override
+        self.box_manual = QtWidgets.QGroupBox()
+        mv = QtWidgets.QVBoxLayout(self.box_manual)
+        self.manual_scroll = QtWidgets.QScrollArea()
+        self.manual_scroll.setWidgetResizable(True)
+        self.manual_scroll.setMinimumHeight(130)
+        self.manual_container = QtWidgets.QWidget()
+        self.manual_layout = QtWidgets.QVBoxLayout(self.manual_container)
+        self.manual_layout.setContentsMargins(4, 4, 4, 4)
+        self.lbl_manual_placeholder = QtWidgets.QLabel()
+        self.manual_layout.addWidget(self.lbl_manual_placeholder)
+        self.manual_scroll.setWidget(self.manual_container)
+        mv.addWidget(self.manual_scroll)
+        left_col.addWidget(self.box_manual, 1)
+
+        # Right Column: Step 3 Fused Surface
+        self.box_fuse = QtWidgets.QGroupBox()
+        fuse_v = QtWidgets.QVBoxLayout(self.box_fuse)
+        fuse_params = QtWidgets.QHBoxLayout()
+        self.spin_probe = QtWidgets.QDoubleSpinBox()
+        self.spin_probe.setRange(1.0, 5.0)
+        self.spin_probe.setSingleStep(0.1)
+        self.spin_grid = QtWidgets.QDoubleSpinBox()
+        self.spin_grid.setRange(0.20, 1.00)
+        self.spin_grid.setSingleStep(0.05)
+        self.spin_zone = QtWidgets.QDoubleSpinBox()
+        self.spin_zone.setRange(2.0, 15.0)
+        self.spin_zone.setSingleStep(1.0)
+        self.lbl_probe = QtWidgets.QLabel()
+        self.lbl_grid = QtWidgets.QLabel()
+        self.lbl_zone = QtWidgets.QLabel()
+        fuse_params.addWidget(self.lbl_probe)
+        fuse_params.addWidget(self.spin_probe)
+        fuse_params.addWidget(self.lbl_grid)
+        fuse_params.addWidget(self.spin_grid)
+        fuse_params.addWidget(self.lbl_zone)
+        fuse_params.addWidget(self.spin_zone)
+        fuse_v.addLayout(fuse_params)
+
+        self.chk_clean_lig = QtWidgets.QCheckBox()
+        self.chk_auto_reproject = QtWidgets.QCheckBox()
+        fuse_v.addWidget(self.chk_clean_lig)
+        fuse_v.addWidget(self.chk_auto_reproject)
+
+        fuse_btns = QtWidgets.QHBoxLayout()
+        self.btn_fuse = QtWidgets.QPushButton()
+        self.btn_fuse.setMinimumHeight(34)
+        self.btn_fuse.clicked.connect(self._fuse_and_project)
+        self.btn_proj_only = QtWidgets.QPushButton()
+        self.btn_proj_only.setMinimumHeight(34)
+        self.btn_proj_only.clicked.connect(self._manual_reproject_only)
+        fuse_btns.addWidget(self.btn_fuse, 2)
+        fuse_btns.addWidget(self.btn_proj_only, 1)
+        fuse_v.addLayout(fuse_btns)
+        right_col.addWidget(self.box_fuse)
+
+        # Right Column: Step 4 Native 3MF Engine
+        self.box_export = QtWidgets.QGroupBox()
+        exp_v = QtWidgets.QVBoxLayout(self.box_export)
+
+        size_grid = QtWidgets.QGridLayout()
+        self.radio_longest_edge = QtWidgets.QRadioButton()
+        self.spin_size_mm = QtWidgets.QDoubleSpinBox()
+        self.spin_size_mm.setRange(10.0, 400.0)
+        self.spin_size_mm.setSingleStep(5.0)
+        self.spin_size_mm.setDecimals(2)
+
+        self.radio_scale = QtWidgets.QRadioButton()
+        self.spin_scale = QtWidgets.QDoubleSpinBox()
+        self.spin_scale.setRange(0.05, 50.0)
+        self.spin_scale.setSingleStep(0.1)
+        self.spin_scale.setDecimals(3)
+
+        self.radio_longest_edge.toggled.connect(self._update_export_controls)
+        self.radio_scale.toggled.connect(self._update_export_controls)
+
+        size_grid.addWidget(self.radio_longest_edge, 0, 0)
+        size_grid.addWidget(self.spin_size_mm, 0, 1)
+        size_grid.addWidget(self.radio_scale, 1, 0)
+        size_grid.addWidget(self.spin_scale, 1, 1)
+        exp_v.addLayout(size_grid)
+
+        smooth_row = QtWidgets.QHBoxLayout()
+        self.chk_smooth = QtWidgets.QCheckBox()
+        self.spin_smooth_mm = QtWidgets.QDoubleSpinBox()
+        self.spin_smooth_mm.setRange(0.01, 1.00)
+        self.spin_smooth_mm.setSingleStep(0.01)
+        self.spin_smooth_mm.setDecimals(3)
+        self.lbl_smooth_mm = QtWidgets.QLabel()
+        self.chk_smooth.toggled.connect(self._update_export_controls)
+        smooth_row.addWidget(self.chk_smooth)
+        smooth_row.addWidget(self.spin_smooth_mm)
+        smooth_row.addWidget(self.lbl_smooth_mm)
+        smooth_row.addStretch()
+        exp_v.addLayout(smooth_row)
+
+        self.chk_carry_colors = QtWidgets.QCheckBox()
+        self.chk_carry_colors.toggled.connect(self._update_export_controls)
+        exp_v.addWidget(self.chk_carry_colors)
+
+        merge_row = QtWidgets.QHBoxLayout()
+        self.chk_merge_colors = QtWidgets.QCheckBox()
+        self.spin_merge_count = QtWidgets.QSpinBox()
+        self.spin_merge_count.setRange(2, 16)
+        self.lbl_merge_colors = QtWidgets.QLabel()
+        self.chk_merge_colors.toggled.connect(self._update_export_controls)
+        merge_row.addSpacing(18)
+        merge_row.addWidget(self.chk_merge_colors)
+        merge_row.addWidget(self.spin_merge_count)
+        merge_row.addWidget(self.lbl_merge_colors)
+        merge_row.addStretch()
+        exp_v.addLayout(merge_row)
+
+        snap_row = QtWidgets.QHBoxLayout()
+        self.chk_snap_palette = QtWidgets.QCheckBox()
+        snap_row.addSpacing(18)
+        snap_row.addWidget(self.chk_snap_palette)
+        exp_v.addLayout(snap_row)
+
+        self.btn_preview_cost = QtWidgets.QPushButton()
+        self.btn_preview_cost.setMinimumHeight(30)
+        self.btn_preview_cost.clicked.connect(self._preview_mesh_and_cost)
+        exp_v.addWidget(self.btn_preview_cost)
+
+        meta_grid = QtWidgets.QGridLayout()
+        self.lbl_parts_mode = QtWidgets.QLabel()
+        self.combo_parts = QtWidgets.QComboBox()
+        for val in ("single", "per_chain", "per_model"):
+            self.combo_parts.addItem("", val)
+        self.lbl_slicer_mode = QtWidgets.QLabel()
+        self.combo_slicer = QtWidgets.QComboBox()
+        for val in ("bambu", "prusa", "standard"):
+            self.combo_slicer.addItem("", val)
+        meta_grid.addWidget(self.lbl_parts_mode, 0, 0)
+        meta_grid.addWidget(self.combo_parts, 0, 1)
+        meta_grid.addWidget(self.lbl_slicer_mode, 1, 0)
+        meta_grid.addWidget(self.combo_slicer, 1, 1)
+        meta_grid.setColumnStretch(1, 1)
+        exp_v.addLayout(meta_grid)
+
+        self.chk_print_check = QtWidgets.QCheckBox()
+        exp_v.addWidget(self.chk_print_check)
+
+        dir_row = QtWidgets.QHBoxLayout()
+        self.lbl_export_dir = QtWidgets.QLabel()
+        self.edit_export_dir = QtWidgets.QLineEdit()
+        self.btn_browse_dir = QtWidgets.QPushButton()
+        self.btn_browse_dir.clicked.connect(self._browse_export_dir)
+        dir_row.addWidget(self.lbl_export_dir)
+        dir_row.addWidget(self.edit_export_dir, 1)
+        dir_row.addWidget(self.btn_browse_dir)
+        exp_v.addLayout(dir_row)
+
+        exp_btns = QtWidgets.QHBoxLayout()
+        self.btn_export_3mf = QtWidgets.QPushButton()
+        self.btn_export_3mf.setMinimumHeight(38)
+        self.btn_export_3mf.setStyleSheet("background-color:#059669; color:white; font-weight:bold; border-radius:5px;")
+        self.btn_export_3mf.clicked.connect(lambda: self._export_3mf(auto_fuse=False))
+
+        self.btn_one_click_all = QtWidgets.QPushButton()
+        self.btn_one_click_all.setMinimumHeight(38)
+        self.btn_one_click_all.setStyleSheet("background-color:#0284C7; color:white; font-weight:bold; border-radius:5px;")
+        self.btn_one_click_all.clicked.connect(lambda: self._export_3mf(auto_fuse=True))
+
+        exp_btns.addWidget(self.btn_export_3mf, 1)
+        exp_btns.addWidget(self.btn_one_click_all, 1)
+        exp_v.addLayout(exp_btns)
+        right_col.addWidget(self.box_export, 1)
+
+        self.lbl_status = QtWidgets.QLabel()
+        self.lbl_status.setWordWrap(True)
+        root_layout.addWidget(self.lbl_status)
+
+    def _update_export_controls(self):
+        by_edge = self.radio_longest_edge.isChecked()
+        self.spin_size_mm.setEnabled(by_edge)
+        self.spin_scale.setEnabled(not by_edge)
+        self.spin_smooth_mm.setEnabled(self.chk_smooth.isChecked())
+        carry = self.chk_carry_colors.isChecked()
+        self.chk_merge_colors.setEnabled(carry)
+        self.spin_merge_count.setEnabled(carry and self.chk_merge_colors.isChecked())
+        self.chk_snap_palette.setEnabled(carry)
+
+    def _on_language_changed(self):
+        lang = self.combo_lang.currentData()
+        if lang and lang != self.lang:
+            self._apply_language(lang, save_pref=True)
+
+    def _apply_language(self, lang, save_pref=True):
+        self.lang = lang if lang in I18N else "zh"
+        if save_pref:
+            self.prefs["lang"] = self.lang
+            save_ui_prefs(self.prefs)
+
+        self.tool_window.title = self._tr("win_title")
+        self.lbl_header_title.setText(self._tr("header_title"))
+        self.lbl_header_sub.setText(self._tr("header_sub"))
+        self.lbl_lang.setText(self._tr("lang_label"))
+        self.btn_reset.setText(self._tr("btn_reset"))
+
+        self.box_preset.setTitle(self._tr("box_preset"))
+        self.lbl_scheme.setText(self._tr("lbl_scheme"))
+        for k, btn in self.preset_btns.items():
+            btn.setText(self._tr(k))
+
+        self.box_colors.setTitle(self._tr("box_colors"))
+        self.lbl_color_count.setText(self._tr("lbl_color_count"))
+        self.lbl_contact_dist.setText(self._tr("lbl_contact_dist"))
+
+        self.box_strat.setTitle(self._tr("box_strat"))
+        self.lbl_strategy.setText(self._tr("lbl_strategy"))
+        strat_keys = ("strat_strict_neighbor_entity", "strat_entity_graph", "strat_entity_shades", "strat_graph")
+        self.combo_strategy.blockSignals(True)
+        for i, sk in enumerate(strat_keys):
+            self.combo_strategy.setItemText(i, self._tr(sk))
+        self.combo_strategy.blockSignals(False)
+
+        self.btn_apply_color.setText(self._tr("btn_apply_color"))
+        self.btn_shuffle.setText(self._tr("btn_shuffle"))
+        self.btn_scan_groups.setText(self._tr("btn_scan_groups"))
+
+        self.box_manual.setTitle(self._tr("box_manual"))
+        if getattr(self, "lbl_manual_placeholder", None) is not None:
+            try:
+                self.lbl_manual_placeholder.setText(self._tr("manual_placeholder"))
+            except RuntimeError:
+                pass
+
+        self.box_fuse.setTitle(self._tr("box_fuse"))
+        self.lbl_probe.setText(self._tr("lbl_probe"))
+        self.lbl_grid.setText(self._tr("lbl_grid"))
+        self.lbl_zone.setText(self._tr("lbl_zone"))
+        self.chk_clean_lig.setText(self._tr("chk_clean_lig"))
+        self.chk_auto_reproject.setText(self._tr("chk_auto_reproject"))
+        self.btn_fuse.setText(self._tr("btn_fuse"))
+        self.btn_proj_only.setText(self._tr("btn_reproject"))
+
+        self.box_export.setTitle(self._tr("box_export"))
+        self.radio_longest_edge.setText(self._tr("radio_longest_edge"))
+        self.radio_scale.setText(self._tr("radio_scale"))
+        self.chk_smooth.setText(self._tr("chk_smooth"))
+        self.lbl_smooth_mm.setText(self._tr("suffix_mm"))
+        self.chk_carry_colors.setText(self._tr("chk_carry_colors"))
+        self.chk_merge_colors.setText(self._tr("chk_merge_colors"))
+        self.lbl_merge_colors.setText(self._tr("suffix_colors"))
+        self.chk_snap_palette.setText(self._tr("chk_snap_palette"))
+        self.btn_preview_cost.setText(self._tr("btn_preview_cost"))
+        self.lbl_parts_mode.setText(self._tr("lbl_parts_mode"))
+        self.lbl_slicer_mode.setText(self._tr("lbl_slicer_mode"))
+
+        self.combo_parts.blockSignals(True)
+        for i, k in enumerate(("parts_single", "parts_per_chain", "parts_per_model")):
+            self.combo_parts.setItemText(i, self._tr(k))
+        self.combo_parts.blockSignals(False)
+
+        self.combo_slicer.blockSignals(True)
+        for i, k in enumerate(("slicer_bambu", "slicer_prusa", "slicer_standard")):
+            self.combo_slicer.setItemText(i, self._tr(k))
+        self.combo_slicer.blockSignals(False)
+
+        self.chk_print_check.setText(self._tr("chk_print_check"))
+        self.lbl_export_dir.setText(self._tr("lbl_export_dir"))
+        self.btn_browse_dir.setText(self._tr("btn_browse"))
+        self.btn_export_3mf.setText(self._tr("btn_export_3mf"))
+        self.btn_one_click_all.setText(self._tr("btn_one_click"))
+
+        if self.current_colors:
+            self._rebuild_swatches()
+        if self._last_stats_mode is not None:
+            mode, ch_map = self._last_stats_mode
+            self._update_color_stats_label(ch_map, mode=mode)
+        else:
+            self.lbl_color_stats.setText(self._tr("stats_empty"))
+        if self._last_group_view is not None:
+            self._rebuild_manual_panel(*self._last_group_view)
+        self.lbl_status.setText(self._tr("status_ready"))
+
+    def _rebuild_swatches(self):
+        for b in self.color_buttons:
+            self.grid_layout.removeWidget(b)
+            b.deleteLater()
+        self.color_buttons.clear()
+
+        cols = 4
+        slot_prefix = self._tr("slot_prefix")
+        for idx, hex_c in enumerate(self.current_colors):
+            btn = QtWidgets.QPushButton(f"{slot_prefix} {idx + 1}\n{hex_c.upper()}")
+            btn.setMinimumHeight(44)
+            self._style_swatch(btn, hex_c)
+            btn.clicked.connect(lambda checked=False, i=idx: self._pick_color(i))
+            self.grid_layout.addWidget(btn, idx // cols, idx % cols)
+            self.color_buttons.append(btn)
+
+    def _style_swatch(self, btn, hex_c):
+        c = QtGui.QColor(hex_c)
+        lum = 0.299 * c.red() + 0.587 * c.green() + 0.114 * c.blue()
+        text_color = "#111111" if lum > 140 else "#FFFFFF"
+        btn.setStyleSheet(
+            f"background-color: {hex_c}; color: {text_color}; "
+            "font-weight: bold; border-radius: 4px; border: 1px solid #555;"
+        )
+
+    def _pick_color(self, idx):
+        cur = QtGui.QColor(self.current_colors[idx])
+        col = QtWidgets.QColorDialog.getColor(cur, self.tool_window.ui_area, self._tr("pick_slot_title", n=idx + 1))
+        if col.isValid():
+            hex_c = col.name().upper()
+            self.current_colors[idx] = hex_c
+            self.color_buttons[idx].setText(f"{self._tr('slot_prefix')} {idx + 1}\n{hex_c}")
+            self._style_swatch(self.color_buttons[idx], hex_c)
+
+    def _on_count_changed(self, new_count):
+        while len(self.current_colors) < new_count:
+            self.current_colors.append("#{:06X}".format(random.randint(0x222222, 0xEEEEEE)))
+        self.current_colors = self.current_colors[:new_count]
+        self._rebuild_swatches()
+        if not self._loading_prefs:
+            self.spin_merge_count.setValue(int(new_count))
+        self._persist_current_state()
+
+    def _refresh_combo(self, select_name=None):
+        self.combo_name.blockSignals(True)
+        self.combo_name.clear()
+        for k in self.palettes:
+            self.combo_name.addItem(k)
+        if select_name and select_name in self.palettes:
+            self.combo_name.setCurrentText(select_name)
+        self.combo_name.blockSignals(False)
+        cur = self.combo_name.currentText()
+        if cur in self.palettes:
+            self._on_select_palette(cur)
+
+    def _on_select_palette(self, name):
+        if name not in self.palettes:
+            return
+        self.current_colors = list(self.palettes[name])
+        self.spin_count.blockSignals(True)
+        self.spin_count.setValue(len(self.current_colors))
+        self.spin_count.blockSignals(False)
+        self._rebuild_swatches()
+        if not self._loading_prefs:
+            self.spin_merge_count.setValue(len(self.current_colors))
+        self._persist_current_state()
+
+    def _restore_state_from_prefs(self):
+        self._loading_prefs = True
+        try:
+            p = self.prefs
+            pname = p.get("palette_name")
+            if pname and pname in self.palettes:
+                self.combo_name.blockSignals(True)
+                self.combo_name.setCurrentText(pname)
+                self.combo_name.blockSignals(False)
+                self._on_select_palette(pname)
+
+            cnt = int(p.get("color_count", len(self.current_colors) or 8))
+            self.spin_count.blockSignals(True)
+            self.spin_count.setValue(max(2, min(15, cnt)))
+            self.spin_count.blockSignals(False)
+            self._on_count_changed(self.spin_count.value())
+
+            self.spin_dist.setValue(float(p.get("contact_dist", 7.0)))
+            strat_idx = self.combo_strategy.findData(p.get("strategy", "strict_neighbor_entity"))
+            if strat_idx >= 0:
+                self.combo_strategy.setCurrentIndex(strat_idx)
+
+            self.spin_probe.setValue(float(p.get("probe", 1.4)))
+            self.spin_grid.setValue(float(p.get("grid", 0.35)))
+            self.spin_zone.setValue(float(p.get("zone", 6.0)))
+            self.chk_clean_lig.setChecked(bool(p.get("clean_lig", True)))
+            self.chk_auto_reproject.setChecked(bool(p.get("auto_reproject", False)))
+
+            if p.get("export_longest_edge", True):
+                self.radio_longest_edge.setChecked(True)
+            else:
+                self.radio_scale.setChecked(True)
+            self.spin_size_mm.setValue(float(p.get("export_size_mm", 120.0)))
+            self.spin_scale.setValue(float(p.get("export_scale", 1.0)))
+            self.chk_smooth.setChecked(bool(p.get("export_smooth", True)))
+            self.spin_smooth_mm.setValue(float(p.get("export_smooth_mm", 0.05)))
+            self.chk_carry_colors.setChecked(bool(p.get("export_colors", True)))
+            self.chk_merge_colors.setChecked(bool(p.get("export_merge", False)))
+            self.spin_merge_count.setValue(int(p.get("export_merge_count", 8)))
+            self.chk_snap_palette.setChecked(bool(p.get("export_snap_palette", False)))
+
+            p_idx = self.combo_parts.findData(p.get("export_parts", "single"))
+            if p_idx >= 0:
+                self.combo_parts.setCurrentIndex(p_idx)
+            s_idx = self.combo_slicer.findData(p.get("export_slicer", "bambu"))
+            if s_idx >= 0:
+                self.combo_slicer.setCurrentIndex(s_idx)
+
+            self.chk_print_check.setChecked(bool(p.get("export_check", True)))
+            self.edit_export_dir.setText(p.get("export_dir") or DEFAULT_UI_PREFS["export_dir"])
+            self._update_export_controls()
+        finally:
+            self._loading_prefs = False
+
+    def _persist_current_state(self, *args):
+        if self._loading_prefs:
+            return
+        self.prefs.update({
+            "lang": self.lang,
+            "export_dir": self.edit_export_dir.text().strip() or DEFAULT_UI_PREFS["export_dir"],
+            "palette_name": self.combo_name.currentText(),
+            "color_count": int(self.spin_count.value()),
+            "contact_dist": round(float(self.spin_dist.value()), 2),
+            "strategy": self.combo_strategy.currentData() or "strict_neighbor_entity",
+            "probe": round(float(self.spin_probe.value()), 2),
+            "grid": round(float(self.spin_grid.value()), 2),
+            "zone": round(float(self.spin_zone.value()), 1),
+            "clean_lig": bool(self.chk_clean_lig.isChecked()),
+            "auto_reproject": bool(self.chk_auto_reproject.isChecked()),
+            "export_longest_edge": bool(self.radio_longest_edge.isChecked()),
+            "export_size_mm": round(float(self.spin_size_mm.value()), 2),
+            "export_scale": round(float(self.spin_scale.value()), 3),
+            "export_smooth": bool(self.chk_smooth.isChecked()),
+            "export_smooth_mm": round(float(self.spin_smooth_mm.value()), 3),
+            "export_colors": bool(self.chk_carry_colors.isChecked()),
+            "export_merge": bool(self.chk_merge_colors.isChecked()),
+            "export_merge_count": int(self.spin_merge_count.value()),
+            "export_snap_palette": bool(self.chk_snap_palette.isChecked()),
+            "export_parts": self.combo_parts.currentData() or "single",
+            "export_slicer": self.combo_slicer.currentData() or "bambu",
+            "export_check": bool(self.chk_print_check.isChecked()),
+        })
+        save_ui_prefs(self.prefs)
+
+    def _connect_persistence_signals(self):
+        for w in (
+            self.spin_dist, self.spin_probe, self.spin_grid, self.spin_zone,
+            self.spin_size_mm, self.spin_scale, self.spin_smooth_mm, self.spin_merge_count,
+        ):
+            w.valueChanged.connect(self._persist_current_state)
+        for cb in (self.combo_strategy, self.combo_parts, self.combo_slicer):
+            cb.currentIndexChanged.connect(self._persist_current_state)
+        for chk in (
+            self.chk_clean_lig, self.chk_auto_reproject, self.radio_longest_edge,
+            self.radio_scale, self.chk_smooth, self.chk_carry_colors,
+            self.chk_merge_colors, self.chk_snap_palette, self.chk_print_check,
+        ):
+            chk.toggled.connect(self._persist_current_state)
+        self.edit_export_dir.editingFinished.connect(self._persist_current_state)
+
+    def _reset_defaults(self):
+        cur_lang = self.lang
+        self.prefs = dict(DEFAULT_UI_PREFS)
+        self.prefs["lang"] = cur_lang
+        save_ui_prefs(self.prefs)
+        self._restore_state_from_prefs()
+        self.lbl_status.setText(self._tr("status_reset"))
+
+    def _save_current(self):
+        name = self.combo_name.currentText()
+        if not name:
+            return
+        self.palettes[name] = list(self.current_colors)
+        save_palettes(self.palettes)
+        self.lbl_status.setText(self._tr("status_saved", name=name))
+
+    def _save_as(self):
+        name, ok = QtWidgets.QInputDialog.getText(
+            self.tool_window.ui_area, self._tr("dlg_save_as_title"), self._tr("dlg_save_as_prompt")
+        )
+        name = name.strip()
+        if ok and name:
+            self.palettes[name] = list(self.current_colors)
+            save_palettes(self.palettes)
+            self._refresh_combo(select_name=name)
+            self.lbl_status.setText(self._tr("status_created", name=name))
+
+    def _rename(self):
+        old = self.combo_name.currentText()
+        if not old:
+            return
+        new, ok = QtWidgets.QInputDialog.getText(
+            self.tool_window.ui_area, self._tr("dlg_rename_title"), self._tr("dlg_rename_prompt"), text=old
+        )
+        new = new.strip()
+        if ok and new and new != old:
+            self.palettes[new] = self.palettes.pop(old)
+            save_palettes(self.palettes)
+            self._refresh_combo(select_name=new)
+
+    def _delete(self):
+        name = self.combo_name.currentText()
+        if len(self.palettes) <= 1:
+            return
+        if name in self.palettes:
+            del self.palettes[name]
+            save_palettes(self.palettes)
+            self._refresh_combo()
+
+    def _import(self):
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self.tool_window.ui_area, self._tr("dlg_import_title"), CONFIG_DIR, "JSON Files (*.json)"
+        )
+        if not path:
+            return
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                raise ValueError(self._tr("dlg_invalid_json"))
+            self.palettes.update(data)
+            save_palettes(self.palettes)
+            self._refresh_combo(select_name=next(iter(data.keys()), None))
+            self.lbl_status.setText(self._tr("status_imported", count=len(data)))
+        except Exception as e:
+            QtWidgets.QMessageBox.critical(self.tool_window.ui_area, self._tr("dlg_import_err"), str(e))
+
+    def _export(self):
+        path, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self.tool_window.ui_area,
+            self._tr("dlg_export_title"),
+            os.path.join(CONFIG_DIR, "palettes_backup.json"),
+            "JSON Files (*.json)",
+        )
+        if not path:
+            return
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(self.palettes, f, ensure_ascii=False, indent=2)
+        self.lbl_status.setText(self._tr("status_exported_json", path=path))
+
+    def _reproject_surfaces(self, struct_obj, force=False):
+        if not force and not self.chk_auto_reproject.isChecked():
+            return False
+        mid = struct_obj.id_string
+        zone_dist = round(self.spin_zone.value(), 1)
+        reprojected = False
+        for child in struct_obj.child_models():
+            if "surface" in (child.name or "").lower():
+                run(
+                    self.session,
+                    f"color zone #{child.id_string} near #{mid} distance {zone_dist} sharpEdges true",
+                    log=False,
+                )
+                reprojected = True
+        return reprojected
+
+    def _manual_reproject_only(self):
+        structs = all_atomic_structures(self.session)
+        if not structs:
+            return
+        self.lbl_status.setText(self._tr("status_reproj_busy"))
+        QtWidgets.QApplication.processEvents()
+        ok = self._reproject_surfaces(structs[0], force=True)
+        self.lbl_status.setText(self._tr("status_reproj_ok" if ok else "status_reproj_none"))
+
+    def _rebuild_manual_panel(self, struct_obj, valid_chains, groups, chain_hex):
+        self._last_group_view = (struct_obj, valid_chains, groups, dict(chain_hex))
+        self.lbl_manual_placeholder = None
+        while self.manual_layout.count():
+            item = self.manual_layout.takeAt(0)
+            w = item.widget()
+            if w:
+                w.deleteLater()
+
+        for gid in sorted(groups.keys()):
+            members = groups[gid]
+            cids = [valid_chains[i][0] for i in members]
+            aa_len = valid_chains[members[0]][1]
+            first_hex = chain_hex.get(cids[0], "#888888")
+
+            row_w = QtWidgets.QWidget()
+            hl = QtWidgets.QHBoxLayout(row_w)
+            hl.setContentsMargins(0, 2, 0, 2)
+            lbl = QtWidgets.QLabel(
+                self._tr("group_row", gid=gid + 1, n=len(cids), cids=",".join(cids), aa=aa_len)
+            )
+            hl.addWidget(lbl, 1)
+
+            btn_grp = QtWidgets.QPushButton(self._tr("btn_color_group"))
+            self._style_swatch(btn_grp, first_hex)
+            btn_grp.setFixedWidth(92)
+            btn_grp.clicked.connect(
+                lambda checked=False, cs=cids, b=btn_grp: self._manual_color_chains(struct_obj, cs, b)
+            )
+            hl.addWidget(btn_grp)
+            self.manual_layout.addWidget(row_w)
+
+            sub_w = QtWidgets.QWidget()
+            sub_l = QtWidgets.QHBoxLayout(sub_w)
+            sub_l.setContentsMargins(12, 0, 0, 4)
+            for cid in cids:
+                hc = chain_hex.get(cid, first_hex)
+                cb = QtWidgets.QPushButton(cid)
+                cb.setFixedSize(36, 24)
+                self._style_swatch(cb, hc)
+                cb.clicked.connect(
+                    lambda checked=False, c=cid, b=cb: self._manual_color_chains(struct_obj, [c], b)
+                )
+                sub_l.addWidget(cb)
+            sub_l.addStretch()
+            self.manual_layout.addWidget(sub_w)
+
+    def _update_color_stats_label(self, chain_hex, mode="actual"):
+        self._last_stats_mode = (mode, dict(chain_hex))
+        if not chain_hex:
+            self.lbl_color_stats.setText(self._tr("stats_empty"))
+            return
+        buckets = defaultdict(list)
+        for cid, hc in chain_hex.items():
+            buckets[hc].append(cid)
+        detail = " | ".join(f"{hc}({','.join(cs)})" for hc, cs in buckets.items())
+        self.lbl_color_stats.setText(
+            self._tr(
+                "stats_fmt",
+                prefix=self._tr(f"stats_{mode}"),
+                n_used=len(buckets),
+                max_slots=len(self.current_colors),
+                detail=detail,
+            )
+        )
+
+    def _preview_strategy_stats(self):
+        structs = all_atomic_structures(self.session)
+        if not structs or not self.current_colors:
+            return
+        chain_hex, _ = smart_color_chains(
+            structs[0],
+            self.current_colors,
+            strategy=self.combo_strategy.currentData(),
+            contact_dist=float(self.spin_dist.value()),
+        )
+        self._update_color_stats_label(chain_hex, mode="preview")
+
+    def _manual_color_chains(self, struct_obj, cids, btn):
+        col = QtWidgets.QColorDialog.getColor(
+            QtGui.QColor("#38BDF8"),
+            self.tool_window.ui_area,
+            self._tr("pick_chain_title", cids=",".join(cids)),
+        )
+        if not col.isValid():
+            return
+        hex_c = col.name().upper()
+        mid = struct_obj.id_string
+        run(self.session, f"color #{mid}/{','.join(cids)} {hex_c}", log=False)
+        self._style_swatch(btn, hex_c)
+        for c in cids:
+            self._current_chain_hex[c] = hex_c
+        self._update_color_stats_label(self._current_chain_hex, mode="manual")
+        reproj = self._reproject_surfaces(struct_obj)
+        self.lbl_status.setText(
+            self._tr("status_manual_reproj" if reproj else "status_manual", cids=",".join(cids), hex=hex_c)
+        )
+
+    def _scan_groups_only(self):
+        structs = all_atomic_structures(self.session)
+        if not structs:
+            QtWidgets.QMessageBox.warning(self.tool_window.ui_area, self._tr("warn_title"), self._tr("warn_no_struct"))
+            return
+        struct_obj = structs[0]
+        valid_chains, _, _, groups = analyze_structure_chains(struct_obj, contact_dist=float(self.spin_dist.value()))
+        if not valid_chains:
+            self.lbl_status.setText(self._tr("warn_no_chains"))
+            return
+        self._rebuild_manual_panel(struct_obj, valid_chains, groups, {})
+        self.lbl_status.setText(self._tr("status_scanned", n_chains=len(valid_chains), n_groups=len(groups)))
+
+    def _apply_colors(self, shuffle=False):
+        structs = all_atomic_structures(self.session)
+        if not structs:
+            QtWidgets.QMessageBox.warning(self.tool_window.ui_area, self._tr("warn_title"), self._tr("warn_no_struct"))
+            return False
+
+        struct_obj = structs[0]
+        mid = struct_obj.id_string
+        seed = None
+        if shuffle:
+            self._seed_counter += 1
+            seed = self._seed_counter
+
+        chain_hex, (valid_chains, groups) = smart_color_chains(
+            struct_obj,
+            self.current_colors,
+            strategy=self.combo_strategy.currentData(),
+            contact_dist=float(self.spin_dist.value()),
+            shuffle_seed=seed,
+        )
+        if not chain_hex:
+            self.lbl_status.setText(self._tr("warn_no_chains"))
+            return False
+
+        hex_buckets = defaultdict(list)
+        for cid, hc in chain_hex.items():
+            hex_buckets[hc].append(cid)
+        for hc, cids in hex_buckets.items():
+            run(self.session, f"color #{mid}/{','.join(cids)} {hc}", log=False)
+
+        self._current_chain_hex = dict(chain_hex)
+        self._update_color_stats_label(self._current_chain_hex, mode="actual")
+        self._rebuild_manual_panel(struct_obj, valid_chains, groups, chain_hex)
+        reprojected = self._reproject_surfaces(struct_obj)
+
+        used_colors = len(hex_buckets)
+        if reprojected:
+            self.lbl_status.setText(self._tr("status_colored_reproj", used=used_colors, n_groups=len(groups)))
+        else:
+            self.lbl_status.setText(
+                self._tr("status_colored", used=used_colors, n_groups=len(groups), n_chains=len(valid_chains))
+            )
+        return True
+
+    def _fuse_and_project(self):
+        structs = all_atomic_structures(self.session)
+        if not structs:
+            QtWidgets.QMessageBox.warning(self.tool_window.ui_area, self._tr("warn_title"), self._tr("warn_no_struct"))
+            return False
+
+        struct_obj = structs[0]
+        mid = struct_obj.id_string
+        probe = round(self.spin_probe.value(), 2)
+        grid = round(self.spin_grid.value(), 2)
+        zone_dist = round(self.spin_zone.value(), 1)
+
+        self.lbl_status.setText(self._tr("status_fuse_busy"))
+        QtWidgets.QApplication.processEvents()
+
+        try:
+            if self.chk_clean_lig.isChecked():
+                run(self.session, f"delete #{mid} & (solvent | ligand)", log=False)
+                for child in struct_obj.child_models():
+                    if "surface" not in (child.name or "").lower():
+                        run(self.session, f"hide #{child.id_string} models", log=False)
+
+            run(self.session, f"hide #{mid} atoms,cartoons", log=False)
+            run(self.session, f"surface close #{mid}", log=False)
+
+            surfs = run(
+                self.session,
+                f"surface #{mid} enclose #{mid} probeRadius {probe} gridSpacing {grid}",
+                log=False,
+            )
+            surf_obj = surfs[0] if isinstance(surfs, (list, tuple)) else surfs
+            surf_id = surf_obj.id_string
+
+            run(
+                self.session,
+                f"color zone #{surf_id} near #{mid} distance {zone_dist} sharpEdges true",
+                log=False,
+            )
+            self.lbl_status.setText(self._tr("status_fuse_ok", surf_id=surf_id))
+            return True
+        except Exception as e:
+            self.lbl_status.setText(self._tr("status_fuse_err", err=e))
+            QtWidgets.QMessageBox.critical(self.tool_window.ui_area, self._tr("err_fuse_title"), str(e))
+            return False
+
+    def _browse_export_dir(self):
+        d = QtWidgets.QFileDialog.getExistingDirectory(
+            self.tool_window.ui_area, self._tr("browse_dir_title"), self.edit_export_dir.text().strip()
+        )
+        if d:
+            self.edit_export_dir.setText(d)
+            self._persist_current_state()
+
+    def _prepare_export_parts(self):
+        parts_mode = self.combo_parts.currentData() or "single"
+        longest = float(self.spin_size_mm.value()) if self.radio_longest_edge.isChecked() else None
+        scale = float(self.spin_scale.value()) if self.radio_scale.isChecked() else None
+        carry = bool(self.chk_carry_colors.isChecked())
+
+        parts = extract_scene_parts(
+            self.session,
+            parts_mode=parts_mode,
+            longest_edge_mm=longest,
+            scale_mm_per_angstrom=scale,
+            carry_colors=carry,
+        )
+        if not parts:
+            return []
+
+        parts = process_parts(
+            parts,
+            smooth=bool(self.chk_smooth.isChecked()),
+            max_flat_mm=float(self.spin_smooth_mm.value()),
+        )
+
+        if carry:
+            target_pal = list(self.current_colors) if self.chk_snap_palette.isChecked() else None
+            max_c = int(self.spin_merge_count.value()) if self.chk_merge_colors.isChecked() else None
+            if target_pal or max_c:
+                parts, _ = apply_color_quantization(parts, max_colors=max_c, target_palette_hex=target_pal)
+        return parts
+
+    def _preview_mesh_and_cost(self):
+        self.lbl_status.setText(self._tr("status_preview_busy"))
+        QtWidgets.QApplication.processEvents()
+        parts = self._prepare_export_parts()
+        if not parts:
+            QtWidgets.QMessageBox.warning(self.tool_window.ui_area, self._tr("warn_title"), self._tr("warn_no_mesh"))
+            return
+
+        p_rep = analyze_printability(parts, lang=self.lang)
+        c_rep = analyze_color_cost(parts, layer_height_mm=0.20, lang=self.lang)
+        self.session.logger.info(p_rep["html"], is_html=True)
+        self.session.logger.info(c_rep["html"], is_html=True)
+        self.lbl_status.setText(
+            self._tr(
+                "status_preview_ok",
+                n_tris=p_rep["triangles"],
+                n_colors=c_rep["n_colors"],
+                boundary=p_rep["boundary_edges"],
+            )
+        )
+
+    def _export_3mf(self, auto_fuse=False):
+        structs = all_atomic_structures(self.session)
+        raw_name = (structs[0].name if structs else "protein") or "protein"
+        safe_name = "".join(c if c.isalnum() or c in "-_" else "_" for c in raw_name.strip()) or "protein"
+        out_dir = self.edit_export_dir.text().strip() or DEFAULT_UI_PREFS["export_dir"]
+        slicer = self.combo_slicer.currentData() or "bambu"
+        default_path = os.path.join(out_dir, f"{safe_name}_{slicer}.3mf")
+
+        save_path, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self.tool_window.ui_area, self._tr("save_file_title"), default_path, "3MF Files (*.3mf)"
+        )
+        if not save_path:
+            return
+        if not save_path.lower().endswith(".3mf"):
+            save_path += ".3mf"
+
+        if auto_fuse:
+            if not structs:
+                QtWidgets.QMessageBox.warning(self.tool_window.ui_area, self._tr("warn_title"), self._tr("warn_no_struct"))
+                return
+            if not self._apply_colors(shuffle=False):
+                return
+            if not self._fuse_and_project():
+                return
+
+        self.lbl_status.setText(self._tr("status_export_busy"))
+        QtWidgets.QApplication.processEvents()
+        t0 = time.perf_counter()
+        try:
+            parts = self._prepare_export_parts()
+            if not parts:
+                QtWidgets.QMessageBox.warning(self.tool_window.ui_area, self._tr("warn_title"), self._tr("warn_no_mesh"))
+                return
+
+            if self.chk_print_check.isChecked():
+                p_rep = analyze_printability(parts, lang=self.lang)
+                self.session.logger.info(p_rep["html"], is_html=True)
+
+            res = export_parts_to_3mf(
+                parts,
+                save_path,
+                slicer=slicer,
+                carry_colors=bool(self.chk_carry_colors.isChecked()),
+            )
+            elapsed = time.perf_counter() - t0
+            norm_path = res["output_path"].replace("\\", "/")
+            self.lbl_status.setText(
+                self._tr(
+                    "status_export_ok",
+                    path=norm_path,
+                    n_tris=res["n_tris"],
+                    n_colors=res["n_colors"],
+                    elapsed=elapsed,
+                )
+            )
+        except Exception as e:
+            self.lbl_status.setText(self._tr("status_export_err", err=e))
+            QtWidgets.QMessageBox.critical(self.tool_window.ui_area, self._tr("err_export_title"), str(e))

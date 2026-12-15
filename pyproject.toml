@@ -1,0 +1,34 @@
+[build-system]
+requires = ["ChimeraX-BundleBuilder"]
+build-backend = "chimerax.bundle_builder.cx_pep517"
+
+[project]
+name = "ChimeraX-Protein3MF"
+version = "0.1.0"
+description = "Protein Multi-Color 3D Print Studio with native 3MF export"
+readme = { file = "README.md", content-type = "text/markdown" }
+dynamic = ["classifiers", "requires-python"]
+dependencies = ["ChimeraX-Core~=1.10"]
+
+[chimerax]
+min-session-version = 1
+max-session-version = 1
+categories = ["General"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+]
+
+[chimerax.tool."Protein 3MF Studio"]
+category = "General"
+description = "Multi-color protein chain coloring, surface enclosure, and native 3MF export"
+
+[chimerax.command."p3mf"]
+category = "General"
+synopsis = "Open Protein Multi-Color 3D Print Studio"
+
+[chimerax.command."h3c_color"]
+category = "General"
+synopsis = "Open Protein Multi-Color 3D Print Studio (alias)"

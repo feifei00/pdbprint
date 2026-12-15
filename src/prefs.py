@@ -1,0 +1,154 @@
+"""Cross-platform palette & UI preferences persistence."""
+
+import json
+import os
+
+from .i18n import I18N
+
+CONFIG_DIR = os.path.join(os.path.expanduser("~"), ".chimerax_protein3mf")
+PALETTE_FILE = os.path.join(CONFIG_DIR, "palettes.json")
+PREFS_FILE = os.path.join(CONFIG_DIR, "ui_prefs.json")
+LEGACY_PALETTE_FILE = r"C:\ChimeraX_Plugins\h3c_palettes.json"
+
+DEFAULT_PALETTES = {
+    "拓竹_Matte_PLA现货直打(8色_H3C满配)": [
+        "#EFECE6",
+        "#3B7EA1",
+        "#7A9E7E",
+        "#D9825B",
+        "#E8C56E",
+        "#B68EA8",
+        "#C84B4B",
+        "#6C757D",
+    ],
+    "Okabe-Ito_顶刊色盲友好(8色_H3C满配)": [
+        "#0072B2",
+        "#E69F00",
+        "#009E73",
+        "#CC79A7",
+        "#56B4E9",
+        "#D55E00",
+        "#F0E442",
+        "#8C96A0",
+    ],
+    "PDB-101_Goodsell改良3D打印风(8色_H3C满配)": [
+        "#76C893",
+        "#52B69A",
+        "#6BAED6",
+        "#F4A261",
+        "#E5989B",
+        "#B39DDB",
+        "#F3E5AB",
+        "#D4C5B9",
+    ],
+    "莫兰迪哑光雕塑(8色_留1槽给支撑)": [
+        "#5C6B73",
+        "#D97757",
+        "#5B8C85",
+        "#E0B566",
+        "#7D8CC4",
+        "#A37E9D",
+        "#EAE4DC",
+        "#C98CA7",
+    ],
+    "高对比科研标准(8色_留1槽给支撑)": [
+        "#E63946",
+        "#457B9D",
+        "#F4A261",
+        "#2A9D8F",
+        "#E9C46A",
+        "#8338EC",
+        "#F1FAEE",
+        "#6C757D",
+    ],
+}
+
+DEFAULT_UI_PREFS = {
+    "lang": "zh",
+    "export_dir": os.path.join(os.path.expanduser("~"), "Desktop"),
+    "palette_name": "拓竹_Matte_PLA现货直打(8色_H3C满配)",
+    "color_count": 8,
+    "contact_dist": 7.0,
+    "strategy": "strict_neighbor_entity",
+    "probe": 1.4,
+    "grid": 0.35,
+    "zone": 6.0,
+    "clean_lig": True,
+    "auto_reproject": False,
+    "export_longest_edge": True,
+    "export_size_mm": 120.0,
+    "export_scale": 1.0,
+    "export_smooth": True,
+    "export_smooth_mm": 0.05,
+    "export_colors": True,
+    "export_merge": False,
+    "export_merge_count": 8,
+    "export_snap_palette": False,
+    "export_parts": "single",
+    "export_slicer": "bambu",
+    "export_check": True,
+}
+
+
+def load_ui_prefs(prefs_path=None):
+    path = prefs_path or PREFS_FILE
+    defaults = dict(DEFAULT_UI_PREFS)
+    if os.path.exists(path):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                defaults.update(data)
+        except Exception:
+            pass
+    if defaults.get("lang") not in I18N:
+        defaults["lang"] = "zh"
+    return defaults
+
+
+def save_ui_prefs(prefs, prefs_path=None):
+    path = prefs_path or PREFS_FILE
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(prefs, f, ensure_ascii=False, indent=2)
+
+
+def load_palettes(palettes_path=None):
+    path = palettes_path or PALETTE_FILE
+    if not os.path.exists(path) and os.path.exists(LEGACY_PALETTE_FILE):
+        try:
+            with open(LEGACY_PALETTE_FILE, "r", encoding="utf-8") as f:
+                legacy = json.load(f)
+            if isinstance(legacy, dict) and legacy:
+                merged = dict(DEFAULT_PALETTES)
+                merged.update(legacy)
+                save_palettes(merged, palettes_path=path)
+                return merged
+        except Exception:
+            pass
+
+    if os.path.exists(path):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict) and data:
+                updated = False
+                for k, v in DEFAULT_PALETTES.items():
+                    if k not in data:
+                        data[k] = list(v)
+                        updated = True
+                if updated:
+                    save_palettes(data, palettes_path=path)
+                return data
+        except Exception:
+            pass
+
+    save_palettes(DEFAULT_PALETTES, palettes_path=path)
+    return {k: list(v) for k, v in DEFAULT_PALETTES.items()}
+
+
+def save_palettes(palettes, palettes_path=None):
+    path = palettes_path or PALETTE_FILE
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(palettes, f, ensure_ascii=False, indent=2)
