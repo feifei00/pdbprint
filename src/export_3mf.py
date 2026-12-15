@@ -53,7 +53,7 @@ def _compact_submesh(vertices, triangles):
     return vertices[used_v], inv.reshape(-1, 3).astype(np.int32)
 
 
-def export_parts_to_3mf(parts, output_path, slicer="bambu", carry_colors=True):
+def export_parts_to_3mf(parts, output_path, slicer="bambu", carry_colors=True, negative_parts_map=None):
     """
     Write PartMesh list to a valid 3MF 1.2.3 archive.
 
@@ -100,31 +100,57 @@ def export_parts_to_3mf(parts, output_path, slicer="bambu", carry_colors=True):
     prusa_obj_blocks = []
     next_id = 2
 
-    for part in parts:
+    neg_map = negative_parts_map or {}
+    for part_idx, part in enumerate(parts):
         p_packed = (
             (part.tri_rgb[:, 0].astype(np.uint32) << 16)
             | (part.tri_rgb[:, 1].astype(np.uint32) << 8)
             | part.tri_rgb[:, 2].astype(np.uint32)
         )
         p_color_idx = np.searchsorted(uniq_packed, p_packed).astype(np.int32)
+        cavs = neg_map.get(part_idx, [])
 
-        if slicer == "bambu" and carry_colors and len(palette_hex) >= 1:
+        if slicer == "bambu" and ((carry_colors and len(palette_hex) >= 1) or cavs):
             sub_ids = []
             bambu_parts_xml = []
-            present_slots = np.unique(p_color_idx).tolist()
-            for slot_idx in present_slots:
-                mask = p_color_idx == slot_idx
-                sv, st = _compact_submesh(part.vertices, part.triangles[mask])
+            if carry_colors and len(palette_hex) >= 1:
+                present_slots = np.unique(p_color_idx).tolist()
+                for slot_idx in present_slots:
+                    mask = p_color_idx == slot_idx
+                    sv, st = _compact_submesh(part.vertices, part.triangles[mask])
+                    sub_id = next_id
+                    next_id += 1
+                    sub_name = f"{part.name}_slot{slot_idx + 1}_{palette_hex[slot_idx]}"
+                    c_arr = np.full(len(st), slot_idx, dtype=np.int32)
+                    model_chunks.append(_mesh_xml_block(sub_id, sub_name, sv, st, c_arr, pid=1))
+                    sub_ids.append(sub_id)
+                    bambu_parts_xml.append(
+                        f'    <part id="{sub_id}" subtype="normal_part">\n'
+                        f'      <metadata key="name" value="{escape(sub_name)}"/>\n'
+                        f'      <metadata key="extruder" value="{slot_idx + 1}"/>\n'
+                        f'    </part>\n'
+                    )
+            else:
+                present_slots = [0]
                 sub_id = next_id
                 next_id += 1
-                sub_name = f"{part.name}_slot{slot_idx + 1}_{palette_hex[slot_idx]}"
-                c_arr = np.full(len(st), slot_idx, dtype=np.int32)
-                model_chunks.append(_mesh_xml_block(sub_id, sub_name, sv, st, c_arr, pid=1))
+                model_chunks.append(_mesh_xml_block(sub_id, part.name, part.vertices, part.triangles, None, pid=1))
                 sub_ids.append(sub_id)
                 bambu_parts_xml.append(
                     f'    <part id="{sub_id}" subtype="normal_part">\n'
-                    f'      <metadata key="name" value="{escape(sub_name)}"/>\n'
-                    f'      <metadata key="extruder" value="{slot_idx + 1}"/>\n'
+                    f'      <metadata key="name" value="{escape(part.name)}"/>\n'
+                    f'      <metadata key="extruder" value="1"/>\n'
+                    f'    </part>\n'
+                )
+
+            for cav in cavs:
+                cav_id = next_id
+                next_id += 1
+                model_chunks.append(_mesh_xml_block(cav_id, cav.name, cav.vertices, cav.triangles, None, pid=1))
+                sub_ids.append(cav_id)
+                bambu_parts_xml.append(
+                    f'    <part id="{cav_id}" subtype="negative_part">\n'
+                    f'      <metadata key="name" value="{escape(cav.name)}"/>\n'
                     f'    </part>\n'
                 )
 

@@ -26,6 +26,14 @@ from .coloring import (
 )
 from .export_3mf import export_parts_to_3mf
 from .i18n import I18N
+from .magnets import (
+    MagnetSpec,
+    apply_magnet_holes,
+    clear_magnet_preview,
+    find_interface_magnet_sites,
+    preview_magnet_sites_in_chimerax,
+    split_parts_with_plane,
+)
 from .mesh_extract import extract_scene_parts
 from .mesh_ops import analyze_printability, process_parts
 from .molecule_print import build_printable_molecule
@@ -419,6 +427,76 @@ class Protein3MFTool(ToolInstance):
         mol_v.addWidget(self.btn_build_mol)
         self.tab_builder.addTab(tab_mol, "")
 
+        # --- Tab 3: Magnets & Pocket Clipping ---
+        tab_mag = QtWidgets.QWidget()
+        mag_v = QtWidgets.QVBoxLayout(tab_mag)
+        self.chk_magnet_enable = QtWidgets.QCheckBox()
+        mag_v.addWidget(self.chk_magnet_enable)
+
+        split_row = QtWidgets.QHBoxLayout()
+        self.chk_split_enable = QtWidgets.QCheckBox()
+        self.lbl_split_axis = QtWidgets.QLabel()
+        self.combo_split_axis = QtWidgets.QComboBox()
+        for ax in ("x", "y", "z"):
+            self.combo_split_axis.addItem(ax.upper(), ax)
+        self.lbl_split_offset = QtWidgets.QLabel()
+        self.spin_split_offset = QtWidgets.QDoubleSpinBox()
+        self.spin_split_offset.setRange(-100.0, 100.0)
+        self.spin_split_offset.setSingleStep(2.0)
+        split_row.addWidget(self.chk_split_enable, 1)
+        split_row.addWidget(self.lbl_split_axis)
+        split_row.addWidget(self.combo_split_axis)
+        split_row.addWidget(self.lbl_split_offset)
+        split_row.addWidget(self.spin_split_offset)
+        mag_v.addLayout(split_row)
+
+        mspec_row = QtWidgets.QHBoxLayout()
+        self.lbl_mag_diam = QtWidgets.QLabel()
+        self.spin_mag_diam = QtWidgets.QDoubleSpinBox()
+        self.spin_mag_diam.setRange(2.0, 12.0)
+        self.spin_mag_diam.setSingleStep(0.5)
+        self.lbl_mag_depth = QtWidgets.QLabel()
+        self.spin_mag_depth = QtWidgets.QDoubleSpinBox()
+        self.spin_mag_depth.setRange(1.0, 8.0)
+        self.spin_mag_depth.setSingleStep(0.5)
+        self.lbl_mag_tol = QtWidgets.QLabel()
+        self.spin_mag_tol = QtWidgets.QDoubleSpinBox()
+        self.spin_mag_tol.setRange(0.05, 0.60)
+        self.spin_mag_tol.setSingleStep(0.05)
+        self.lbl_mag_pairs = QtWidgets.QLabel()
+        self.spin_mag_pairs = QtWidgets.QSpinBox()
+        self.spin_mag_pairs.setRange(1, 4)
+        mspec_row.addWidget(self.lbl_mag_diam)
+        mspec_row.addWidget(self.spin_mag_diam)
+        mspec_row.addWidget(self.lbl_mag_depth)
+        mspec_row.addWidget(self.spin_mag_depth)
+        mspec_row.addWidget(self.lbl_mag_tol)
+        mspec_row.addWidget(self.spin_mag_tol)
+        mspec_row.addWidget(self.lbl_mag_pairs)
+        mspec_row.addWidget(self.spin_mag_pairs)
+        mag_v.addLayout(mspec_row)
+
+        meng_row = QtWidgets.QHBoxLayout()
+        self.lbl_mag_engine = QtWidgets.QLabel()
+        self.combo_mag_engine = QtWidgets.QComboBox()
+        for val in ("auto", "negative_part"):
+            self.combo_mag_engine.addItem("", val)
+        meng_row.addWidget(self.lbl_mag_engine)
+        meng_row.addWidget(self.combo_mag_engine, 1)
+        mag_v.addLayout(meng_row)
+
+        mbtn_row = QtWidgets.QHBoxLayout()
+        self.btn_preview_magnets = QtWidgets.QPushButton()
+        self.btn_preview_magnets.setMinimumHeight(32)
+        self.btn_preview_magnets.clicked.connect(self._preview_magnets)
+        self.btn_clear_magnets = QtWidgets.QPushButton()
+        self.btn_clear_magnets.setMinimumHeight(32)
+        self.btn_clear_magnets.clicked.connect(self._clear_magnets)
+        mbtn_row.addWidget(self.btn_preview_magnets, 2)
+        mbtn_row.addWidget(self.btn_clear_magnets, 1)
+        mag_v.addLayout(mbtn_row)
+        self.tab_builder.addTab(tab_mag, "")
+
         step3_v.addWidget(self.tab_builder)
         right_col.addWidget(self.box_fuse)
 
@@ -605,6 +683,7 @@ class Protein3MFTool(ToolInstance):
         self.tab_builder.setTabText(0, self._tr("tab_surface"))
         self.tab_builder.setTabText(1, self._tr("tab_cartoon"))
         self.tab_builder.setTabText(2, self._tr("tab_molecule"))
+        self.tab_builder.setTabText(3, self._tr("tab_magnets"))
 
         self.lbl_probe.setText(self._tr("lbl_probe"))
         self.lbl_grid.setText(self._tr("lbl_grid"))
@@ -649,6 +728,22 @@ class Protein3MFTool(ToolInstance):
         self.btn_carbon_color.setText(self._tr("btn_carbon_color"))
         self.btn_pi_color.setText(self._tr("btn_pi_color"))
         self.btn_build_mol.setText(self._tr("btn_build_mol"))
+
+        self.chk_magnet_enable.setText(self._tr("chk_magnet_enable"))
+        self.chk_split_enable.setText(self._tr("chk_split_enable"))
+        self.lbl_split_axis.setText(self._tr("lbl_split_axis"))
+        self.lbl_split_offset.setText(self._tr("lbl_split_offset"))
+        self.lbl_mag_diam.setText(self._tr("lbl_mag_diam"))
+        self.lbl_mag_depth.setText(self._tr("lbl_mag_depth"))
+        self.lbl_mag_tol.setText(self._tr("lbl_mag_tol"))
+        self.lbl_mag_pairs.setText(self._tr("lbl_mag_pairs"))
+        self.lbl_mag_engine.setText(self._tr("lbl_mag_engine"))
+        self.combo_mag_engine.blockSignals(True)
+        for i, mk in enumerate(("mag_eng_auto", "mag_eng_negpart")):
+            self.combo_mag_engine.setItemText(i, self._tr(mk))
+        self.combo_mag_engine.blockSignals(False)
+        self.btn_preview_magnets.setText(self._tr("btn_preview_magnets"))
+        self.btn_clear_magnets.setText(self._tr("btn_clear_magnets"))
 
         self.box_export.setTitle(self._tr("box_export"))
         self.radio_longest_edge.setText(self._tr("radio_longest_edge"))
@@ -800,7 +895,7 @@ class Protein3MFTool(ToolInstance):
             self.chk_clean_lig.setChecked(bool(p.get("clean_lig", True)))
             self.chk_auto_reproject.setChecked(bool(p.get("auto_reproject", False)))
 
-            self.tab_builder.setCurrentIndex(max(0, min(2, int(p.get("build_tab_idx", 0)))))
+            self.tab_builder.setCurrentIndex(max(0, min(3, int(p.get("build_tab_idx", 0)))))
             self.spin_c_width.setValue(float(p.get("cartoon_width", 2.6)))
             self.spin_c_thick.setValue(float(p.get("cartoon_thickness", 1.3)))
             self.spin_c_coil.setValue(float(p.get("cartoon_coil_d", 1.5)))
@@ -829,6 +924,20 @@ class Protein3MFTool(ToolInstance):
             self._inline_colors["carbon"] = str(p.get("mol_carbon_hex", "#6C757D"))
             self._inline_colors["pi"] = str(p.get("mol_pi_hex", "#E8C56E"))
             self._refresh_inline_swatches()
+
+            self.chk_magnet_enable.setChecked(bool(p.get("magnet_enable", False)))
+            self.chk_split_enable.setChecked(bool(p.get("split_enable", False)))
+            ax_idx = self.combo_split_axis.findData(p.get("split_axis", "x"))
+            if ax_idx >= 0:
+                self.combo_split_axis.setCurrentIndex(ax_idx)
+            self.spin_split_offset.setValue(float(p.get("split_offset_mm", 0.0)))
+            self.spin_mag_diam.setValue(float(p.get("magnet_diam_mm", 4.0)))
+            self.spin_mag_depth.setValue(float(p.get("magnet_depth_mm", 2.0)))
+            self.spin_mag_tol.setValue(float(p.get("magnet_tol_mm", 0.20)))
+            self.spin_mag_pairs.setValue(int(p.get("magnet_max_pairs", 2)))
+            me_idx = self.combo_mag_engine.findData(p.get("magnet_engine", "auto"))
+            if me_idx >= 0:
+                self.combo_mag_engine.setCurrentIndex(me_idx)
 
             if p.get("export_longest_edge", True):
                 self.radio_longest_edge.setChecked(True)
@@ -892,6 +1001,15 @@ class Protein3MFTool(ToolInstance):
             "mol_apply_cpk": bool(self.chk_cpk_colors.isChecked()),
             "mol_carbon_hex": self._inline_colors["carbon"],
             "mol_pi_hex": self._inline_colors["pi"],
+            "magnet_enable": bool(self.chk_magnet_enable.isChecked()),
+            "split_enable": bool(self.chk_split_enable.isChecked()),
+            "split_axis": self.combo_split_axis.currentData() or "x",
+            "split_offset_mm": round(float(self.spin_split_offset.value()), 2),
+            "magnet_diam_mm": round(float(self.spin_mag_diam.value()), 2),
+            "magnet_depth_mm": round(float(self.spin_mag_depth.value()), 2),
+            "magnet_tol_mm": round(float(self.spin_mag_tol.value()), 2),
+            "magnet_max_pairs": int(self.spin_mag_pairs.value()),
+            "magnet_engine": self.combo_mag_engine.currentData() or "auto",
             "export_longest_edge": bool(self.radio_longest_edge.isChecked()),
             "export_size_mm": round(float(self.spin_size_mm.value()), 2),
             "export_scale": round(float(self.spin_scale.value()), 3),
@@ -912,12 +1030,15 @@ class Protein3MFTool(ToolInstance):
             self.spin_dist, self.spin_probe, self.spin_grid, self.spin_zone,
             self.spin_c_width, self.spin_c_thick, self.spin_c_coil, self.spin_hbond_mm,
             self.spin_atom_scale, self.spin_h_scale, self.spin_bond_r,
+            self.spin_split_offset, self.spin_mag_diam, self.spin_mag_depth,
+            self.spin_mag_tol, self.spin_mag_pairs,
             self.spin_size_mm, self.spin_scale, self.spin_smooth_mm, self.spin_merge_count,
         ):
             w.valueChanged.connect(self._persist_current_state)
         for cb in (
             self.combo_strategy, self.combo_hbond, self.combo_mol_style,
-            self.combo_aromatic, self.combo_parts, self.combo_slicer,
+            self.combo_aromatic, self.combo_split_axis, self.combo_mag_engine,
+            self.combo_parts, self.combo_slicer,
         ):
             cb.currentIndexChanged.connect(self._persist_current_state)
         self.tab_builder.currentChanged.connect(self._persist_current_state)
@@ -925,6 +1046,7 @@ class Protein3MFTool(ToolInstance):
             self.chk_clean_lig, self.chk_auto_reproject, self.chk_disulfide,
             self.chk_autostruts, self.chk_keep_ligands, self.chk_keep_h,
             self.chk_multi_bonds, self.chk_cpk_colors,
+            self.chk_magnet_enable, self.chk_split_enable,
             self.radio_longest_edge, self.radio_scale, self.chk_smooth,
             self.chk_carry_colors, self.chk_merge_colors, self.chk_snap_palette,
             self.chk_print_check,
@@ -1342,8 +1464,70 @@ class Protein3MFTool(ToolInstance):
             self.edit_export_dir.setText(d)
             self._persist_current_state()
 
-    def _prepare_export_parts(self):
+    def _magnet_spec(self):
+        return MagnetSpec(
+            diam_mm=float(self.spin_mag_diam.value()),
+            depth_mm=float(self.spin_mag_depth.value()),
+            radial_tol_mm=float(self.spin_mag_tol.value()),
+            depth_tol_mm=float(self.spin_mag_tol.value()),
+            max_per_pair=int(self.spin_mag_pairs.value()),
+        )
+
+    def _preview_magnets(self):
         parts_mode = self.combo_parts.currentData() or "single"
+        if self.chk_magnet_enable.isChecked() and not self.chk_split_enable.isChecked() and parts_mode == "single":
+            parts_mode = "per_chain"
+        longest = float(self.spin_size_mm.value()) if self.radio_longest_edge.isChecked() else None
+        scale = float(self.spin_scale.value()) if self.radio_scale.isChecked() else None
+
+        parts, tf = extract_scene_parts(
+            self.session,
+            parts_mode=parts_mode,
+            longest_edge_mm=longest,
+            scale_mm_per_angstrom=scale,
+            carry_colors=True,
+            return_transform=True,
+        )
+        if not parts:
+            QtWidgets.QMessageBox.warning(self.tool_window.ui_area, self._tr("warn_title"), self._tr("warn_no_mesh"))
+            return
+        spec = self._magnet_spec()
+        try:
+            if self.chk_split_enable.isChecked():
+                _, sites = split_parts_with_plane(
+                    parts,
+                    axis=self.combo_split_axis.currentData() or "x",
+                    offset_mm=float(self.spin_split_offset.value()),
+                    spec=spec,
+                )
+            else:
+                sites = find_interface_magnet_sites(parts, spec)
+            if not sites:
+                clear_magnet_preview(self.session)
+                self.lbl_status.setText(self._tr("status_mag_none"))
+                return
+            structs = all_atomic_structures(self.session)
+            preview_magnet_sites_in_chimerax(
+                self.session, sites, spec, tf, parent_model=structs[0] if structs else None
+            )
+            self.lbl_status.setText(
+                self._tr("status_mag_preview", n_sites=len(sites), n_holes=len(sites) * 2)
+            )
+        except Exception as e:
+            self.lbl_status.setText(self._tr("status_fuse_err", err=e))
+            QtWidgets.QMessageBox.critical(self.tool_window.ui_area, self._tr("err_fuse_title"), str(e))
+
+    def _clear_magnets(self):
+        clear_magnet_preview(self.session)
+        self.lbl_status.setText(self._tr("status_mag_cleared"))
+
+    def _prepare_export_parts(self, with_magnets=False):
+        parts_mode = self.combo_parts.currentData() or "single"
+        want_split = bool(self.chk_split_enable.isChecked())
+        want_mag = bool(self.chk_magnet_enable.isChecked())
+        if want_mag and not want_split and parts_mode == "single":
+            parts_mode = "per_chain"
+
         longest = float(self.spin_size_mm.value()) if self.radio_longest_edge.isChecked() else None
         scale = float(self.spin_scale.value()) if self.radio_scale.isChecked() else None
         carry = bool(self.chk_carry_colors.isChecked())
@@ -1356,7 +1540,7 @@ class Protein3MFTool(ToolInstance):
             carry_colors=carry,
         )
         if not parts:
-            return []
+            return ([], {}, None) if with_magnets else []
 
         parts = process_parts(
             parts,
@@ -1369,12 +1553,38 @@ class Protein3MFTool(ToolInstance):
             max_c = int(self.spin_merge_count.value()) if self.chk_merge_colors.isChecked() else None
             if target_pal or max_c:
                 parts, _ = apply_color_quantization(parts, max_colors=max_c, target_palette_hex=target_pal)
+
+        neg_map = {}
+        mag_stats = None
+        if want_split or want_mag:
+            spec = self._magnet_spec()
+            sites = []
+            if want_split:
+                parts, sites = split_parts_with_plane(
+                    parts,
+                    axis=self.combo_split_axis.currentData() or "x",
+                    offset_mm=float(self.spin_split_offset.value()),
+                    spec=spec,
+                )
+            elif want_mag:
+                sites = find_interface_magnet_sites(parts, spec)
+
+            if sites and (want_mag or want_split):
+                parts, neg_map, mag_stats = apply_magnet_holes(
+                    parts,
+                    sites,
+                    spec,
+                    engine=self.combo_mag_engine.currentData() or "auto",
+                )
+
+        if with_magnets:
+            return parts, neg_map, mag_stats
         return parts
 
     def _preview_mesh_and_cost(self):
         self.lbl_status.setText(self._tr("status_preview_busy"))
         QtWidgets.QApplication.processEvents()
-        parts = self._prepare_export_parts()
+        parts, neg_map, mag_stats = self._prepare_export_parts(with_magnets=True)
         if not parts:
             QtWidgets.QMessageBox.warning(self.tool_window.ui_area, self._tr("warn_title"), self._tr("warn_no_mesh"))
             return
@@ -1383,6 +1593,13 @@ class Protein3MFTool(ToolInstance):
         c_rep = analyze_color_cost(parts, layer_height_mm=0.20, lang=self.lang)
         self.session.logger.info(p_rep["html"], is_html=True)
         self.session.logger.info(c_rep["html"], is_html=True)
+        if mag_stats and mag_stats.get("n_sites", 0) > 0:
+            self.session.logger.info(
+                f"<b>[Magnets]</b> sites={mag_stats['n_sites']} | "
+                f"manifold3d_holes={mag_stats['n_holes_manifold']} | "
+                f"negative_part_holes={mag_stats['n_holes_negpart']} ({mag_stats['engine_used']})",
+                is_html=True,
+            )
         self.lbl_status.setText(
             self._tr(
                 "status_preview_ok",
@@ -1431,7 +1648,7 @@ class Protein3MFTool(ToolInstance):
         QtWidgets.QApplication.processEvents()
         t0 = time.perf_counter()
         try:
-            parts = self._prepare_export_parts()
+            parts, neg_map, mag_stats = self._prepare_export_parts(with_magnets=True)
             if not parts:
                 QtWidgets.QMessageBox.warning(self.tool_window.ui_area, self._tr("warn_title"), self._tr("warn_no_mesh"))
                 return
@@ -1445,6 +1662,7 @@ class Protein3MFTool(ToolInstance):
                 save_path,
                 slicer=slicer,
                 carry_colors=bool(self.chk_carry_colors.isChecked()),
+                negative_parts_map=neg_map,
             )
             elapsed = time.perf_counter() - t0
             norm_path = res["output_path"].replace("\\", "/")

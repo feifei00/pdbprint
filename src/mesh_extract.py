@@ -105,6 +105,8 @@ def _walk_model_drawings(model, top_model, buckets, key_fn):
     def _walk_drawing_node(d, owner_model):
         if not getattr(d, "display", True):
             return
+        if getattr(d, "name", "") == "Print_MagnetPreview":
+            return
         geom = _extract_drawing_geometry(d)
         if geom is not None:
             k = key_fn(owner_model, top_model, d)
@@ -177,6 +179,7 @@ def extract_scene_parts(
     longest_edge_mm=120.0,
     scale_mm_per_angstrom=None,
     carry_colors=True,
+    return_transform=False,
 ):
     """
     Extract visible meshes from ChimeraX session into scaled PartMesh objects (in mm).
@@ -197,10 +200,12 @@ def extract_scene_parts(
     model_set = set(all_models)
     top_models = [
         m for m in all_models
-        if getattr(m, "parent", None) not in model_set and getattr(m, "display", True)
+        if getattr(m, "parent", None) not in model_set
+        and getattr(m, "display", True)
+        and getattr(m, "name", "") != "Print_MagnetPreview"
     ]
     if not top_models:
-        return []
+        return ([], None) if return_transform else []
 
     buckets = defaultdict(list)
 
@@ -223,7 +228,7 @@ def extract_scene_parts(
             _walk_model_drawings(tm, tm, buckets, key_fn)
 
     if not buckets:
-        return []
+        return ([], None) if return_transform else []
 
     raw_parts = []
     if parts_mode == "per_chain":
@@ -238,7 +243,7 @@ def extract_scene_parts(
             raw_parts.append((pname, v, t, c))
 
     if not raw_parts:
-        return []
+        return ([], None) if return_transform else []
 
     # Global bounding box in Angstroms for uniform scaling + bed centering
     g_min = np.min([v.min(axis=0) for _, v, _, _ in raw_parts], axis=0)
@@ -268,4 +273,11 @@ def extract_scene_parts(
             rgb = c
         parts.append(PartMesh(name=pname, vertices=scaled_v, triangles=t, tri_rgb=rgb))
 
+    transform_info = {
+        "scale": float(scale),
+        "xy_center": xy_center.copy(),
+        "z_min": float(z_min),
+    }
+    if return_transform:
+        return parts, transform_info
     return parts

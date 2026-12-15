@@ -4,11 +4,11 @@ build-backend = "chimerax.bundle_builder.cx_pep517"
 
 [project]
 name = "ChimeraX-Protein3MF"
-version = "0.2.0"
+version = "0.3.0"
 description = "Protein Multi-Color 3D Print Studio with native 3MF export"
 readme = { file = "README.md", content-type = "text/markdown" }
 dynamic = ["classifiers", "requires-python"]
-dependencies = ["ChimeraX-Core~=1.10"]
+dependencies = ["ChimeraX-Core~=1.10", "manifold3d"]
 
 [chimerax]
 min-session-version = 1
