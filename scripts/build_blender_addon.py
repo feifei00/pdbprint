@@ -1,29 +1,58 @@
-"""Bundle `blender_addon/pdbprint_blender` + `src/core` into a Blender Add-on / Extension ZIP."""
+"""Bundle `blender_addon/pdbprint_blender` + `src/core` via official `blender --command extension build`."""
 
+import glob
 import os
+import shutil
+import subprocess
 import sys
+import tempfile
 import zipfile
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BLENDER_ADDON_DIR = os.path.join(ROOT_DIR, "blender_addon", "pdbprint_blender")
 CORE_DIR = os.path.join(ROOT_DIR, "src", "core")
 DIST_DIR = os.path.join(ROOT_DIR, "dist")
-VERSION = "0.6.0"
+VERSION = "0.6.1"
+
+_EXT_LICENSE_TEXT = """GNU GENERAL PUBLIC LICENSE
+Version 3, 29 June 2007 (or any later version)
+
+Copyright (C) 2026 Yunjie Shi <shiyunjie@gmail.com>
+
+This Blender extension is free software: you can redistribute it and/or modify
+it under the terms of the GNU General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+The shared host-agnostic modules under `core/` remain dual-compatible under the MIT License.
+See https://www.gnu.org/licenses/gpl-3.0.txt for the full GPLv3 license text.
+"""
 
 
-def _add_tree_to_zip(zf, src_dir, arc_prefix):
-    added = 0
+def _find_blender_exe():
+    env_p = os.environ.get("BLENDER_EXE")
+    if env_p and os.path.isfile(env_p):
+        return env_p
+    for pat in (
+        r"C:\Program Files\Blender Foundation\Blender*\blender.exe",
+        r"D:\*Blender*\blender.exe",
+    ):
+        hits = sorted(glob.glob(pat), reverse=True)
+        if hits:
+            return hits[0]
+    return shutil.which("blender")
+
+
+def _copy_clean_tree(src_dir, dst_dir):
     for dirpath, dirnames, filenames in os.walk(src_dir):
         dirnames[:] = [d for d in sorted(dirnames) if d not in ("__pycache__", ".git", ".pytest_cache")]
+        rel_dir = os.path.relpath(dirpath, src_dir)
+        target_dir = dst_dir if rel_dir == "." else os.path.join(dst_dir, rel_dir)
+        os.makedirs(target_dir, exist_ok=True)
         for fname in sorted(filenames):
             if fname.endswith((".pyc", ".pyo")):
                 continue
-            full_path = os.path.join(dirpath, fname)
-            rel_path = os.path.relpath(full_path, src_dir).replace("\\", "/")
-            arcname = f"{arc_prefix}/{rel_path}"
-            zf.write(full_path, arcname)
-            added += 1
-    return added
+            shutil.copy2(os.path.join(dirpath, fname), os.path.join(target_dir, fname))
 
 
 def build_blender_zip(version=VERSION):
@@ -33,29 +62,57 @@ def build_blender_zip(version=VERSION):
         raise FileNotFoundError(f"Missing core dir: {CORE_DIR}")
 
     os.makedirs(DIST_DIR, exist_ok=True)
-    out_zip = os.path.join(DIST_DIR, f"Blender-PDBPrint-v{version}.zip")
+    out_zip = os.path.join(DIST_DIR, f"pdbprint_blender-{version}.zip")
 
-    with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        n_addon = _add_tree_to_zip(zf, BLENDER_ADDON_DIR, "pdbprint_blender")
-        n_core = _add_tree_to_zip(zf, CORE_DIR, "pdbprint_blender/core")
+    stage = tempfile.mkdtemp(prefix="pdbprint_bl_stage_")
+    try:
+        _copy_clean_tree(BLENDER_ADDON_DIR, stage)
+        _copy_clean_tree(CORE_DIR, os.path.join(stage, "core"))
+        with open(os.path.join(stage, "LICENSE"), "w", encoding="utf-8") as f:
+            f.write(_EXT_LICENSE_TEXT)
+
+        blender_exe = _find_blender_exe()
+        if blender_exe:
+            cmd = [
+                blender_exe,
+                "--command",
+                "extension",
+                "build",
+                "--source-dir",
+                stage,
+                "--output-filepath",
+                out_zip,
+            ]
+            subprocess.run(cmd, check=True)
+            vcmd = [blender_exe, "--command", "extension", "validate", out_zip]
+            subprocess.run(vcmd, check=True)
+        else:
+            with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                for dp, _, fns in os.walk(stage):
+                    for fn in sorted(fns):
+                        fp = os.path.join(dp, fn)
+                        zf.write(fp, os.path.relpath(fp, stage).replace("\\", "/"))
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
 
     with zipfile.ZipFile(out_zip, "r") as zf:
         names = set(zf.namelist())
         required = {
-            "pdbprint_blender/__init__.py",
-            "pdbprint_blender/blender_manifest.toml",
-            "pdbprint_blender/blender_adapter.py",
-            "pdbprint_blender/operators.py",
-            "pdbprint_blender/panel.py",
-            "pdbprint_blender/core/__init__.py",
-            "pdbprint_blender/core/export_3mf.py",
+            "blender_manifest.toml",
+            "__init__.py",
+            "blender_adapter.py",
+            "operators.py",
+            "panel.py",
+            "LICENSE",
+            "core/__init__.py",
+            "core/export_3mf.py",
         }
         missing = required - names
         if missing:
             raise RuntimeError(f"ZIP verification failed, missing: {sorted(missing)}")
 
     size_kb = os.path.getsize(out_zip) / 1024.0
-    print(f"[build_blender_addon] Built {out_zip} ({n_addon + n_core} files, {size_kb:.1f} KB)")
+    print(f"[build_blender_addon] Built & validated {out_zip} ({len(names)} files, {size_kb:.1f} KB)")
     return out_zip
 
 

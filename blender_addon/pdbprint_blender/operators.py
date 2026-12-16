@@ -3,7 +3,6 @@
 import os
 import threading
 import time
-import webbrowser
 
 import bpy
 import numpy as np
@@ -444,7 +443,7 @@ class PDBPRINT_OT_open_cloud(bpy.types.Operator):
     bl_label = "Upload & Instant Quote at pdbprint.com"
 
     def execute(self, context):
-        webbrowser.open("https://pdbprint.com")
+        bpy.ops.wm.url_open(url="https://pdbprint.com")
         return {"FINISHED"}
 
 
