@@ -1,0 +1,15 @@
+schema_version = "1.0.0"
+
+id = "pdbprint_blender"
+version = "0.6.0"
+name = "PDBPrint Multi-Color 3MF Studio"
+tagline = "Export watertight single-mesh paint_color 3MF from MolecularNodes and Blender meshes"
+maintainer = "Yunjie Shi <shiyunjie@gmail.com>"
+type = "add-on"
+
+website = "https://pdbprint.com"
+tags = ["Import-Export", "3D View"]
+
+blender_version_min = "3.6.0"
+license = ["SPDX:MIT"]
+copyright = ["2026 Yunjie Shi"]
