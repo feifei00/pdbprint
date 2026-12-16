@@ -1,10 +1,12 @@
-"""ChimeraX ToolInstance UI for Protein Multi-Color 3D Print Studio (Native 3MF Engine)."""
+"""ChimeraX ToolInstance UI for PDBPrint Multi-Color 3D Print Studio (Native 3MF Engine)."""
 
 import json
 import os
 import random
 import time
 from collections import defaultdict
+
+import numpy as np
 
 from chimerax.atomic import all_atomic_structures
 from chimerax.core.commands import run
@@ -34,9 +36,10 @@ from .magnets import (
     preview_magnet_sites_in_chimerax,
     split_parts_with_plane,
 )
-from .mesh_extract import extract_scene_parts
+from .mesh_extract import PartMesh, extract_scene_parts
 from .mesh_ops import analyze_printability, process_parts
 from .molecule_print import build_printable_molecule
+from .orientation import optimize_parts_orientation
 from .prefs import (
     CONFIG_DIR,
     DEFAULT_UI_PREFS,
@@ -47,13 +50,13 @@ from .prefs import (
 )
 
 
-class Protein3MFTool(ToolInstance):
+class PDBPrintTool(ToolInstance):
     SESSION_ENDURING = False
     SESSION_SAVE = False
 
     def __init__(self, session, tool_name):
         super().__init__(session, tool_name)
-        self.display_name = "Protein 3MF Studio"
+        self.display_name = "PDBPrint"
         self.prefs = load_ui_prefs()
         self.lang = self.prefs.get("lang", "zh")
         self.palettes = load_palettes()
@@ -352,6 +355,18 @@ class Protein3MFTool(ToolInstance):
         lig_row.addWidget(self.chk_keep_ligands)
         cart_v.addLayout(lig_row)
 
+        plddt_row = QtWidgets.QHBoxLayout()
+        self.chk_trim_plddt = QtWidgets.QCheckBox()
+        self.lbl_plddt_cutoff = QtWidgets.QLabel()
+        self.spin_plddt_cutoff = QtWidgets.QDoubleSpinBox()
+        self.spin_plddt_cutoff.setRange(20.0, 90.0)
+        self.spin_plddt_cutoff.setSingleStep(5.0)
+        self.spin_plddt_cutoff.setDecimals(1)
+        plddt_row.addWidget(self.chk_trim_plddt, 1)
+        plddt_row.addWidget(self.lbl_plddt_cutoff)
+        plddt_row.addWidget(self.spin_plddt_cutoff)
+        cart_v.addLayout(plddt_row)
+
         self.btn_build_cartoon = QtWidgets.QPushButton()
         self.btn_build_cartoon.setMinimumHeight(34)
         self.btn_build_cartoon.clicked.connect(self._build_cartoon)
@@ -540,6 +555,9 @@ class Protein3MFTool(ToolInstance):
         smooth_row.addStretch()
         exp_v.addLayout(smooth_row)
 
+        self.chk_remove_cavities = QtWidgets.QCheckBox()
+        exp_v.addWidget(self.chk_remove_cavities)
+
         self.chk_carry_colors = QtWidgets.QCheckBox()
         self.chk_carry_colors.toggled.connect(self._update_export_controls)
         exp_v.addWidget(self.chk_carry_colors)
@@ -577,10 +595,16 @@ class Protein3MFTool(ToolInstance):
         self.combo_slicer = QtWidgets.QComboBox()
         for val in ("bambu", "prusa", "standard"):
             self.combo_slicer.addItem("", val)
+        self.lbl_auto_orient = QtWidgets.QLabel()
+        self.combo_auto_orient = QtWidgets.QComboBox()
+        for val in ("off", "min_toolchanges", "min_support"):
+            self.combo_auto_orient.addItem("", val)
         meta_grid.addWidget(self.lbl_parts_mode, 0, 0)
         meta_grid.addWidget(self.combo_parts, 0, 1)
         meta_grid.addWidget(self.lbl_slicer_mode, 1, 0)
         meta_grid.addWidget(self.combo_slicer, 1, 1)
+        meta_grid.addWidget(self.lbl_auto_orient, 2, 0)
+        meta_grid.addWidget(self.combo_auto_orient, 2, 1)
         meta_grid.setColumnStretch(1, 1)
         exp_v.addLayout(meta_grid)
 
@@ -611,6 +635,12 @@ class Protein3MFTool(ToolInstance):
         exp_btns.addWidget(self.btn_export_3mf, 1)
         exp_btns.addWidget(self.btn_one_click_all, 1)
         exp_v.addLayout(exp_btns)
+
+        self.btn_order_pdbprint = QtWidgets.QPushButton()
+        self.btn_order_pdbprint.setMinimumHeight(30)
+        self.btn_order_pdbprint.setStyleSheet("background-color:#4F46E5; color:white; font-weight:bold; border-radius:5px;")
+        self.btn_order_pdbprint.clicked.connect(self._open_pdbprint_cloud)
+        exp_v.addWidget(self.btn_order_pdbprint)
         right_col.addWidget(self.box_export, 1)
 
         self.lbl_status = QtWidgets.QLabel()
@@ -707,6 +737,8 @@ class Protein3MFTool(ToolInstance):
         self.btn_ss_color.setText(self._tr("btn_ss_color"))
         self.chk_autostruts.setText(self._tr("chk_autostruts"))
         self.chk_keep_ligands.setText(self._tr("chk_keep_ligands"))
+        self.chk_trim_plddt.setText(self._tr("chk_trim_plddt"))
+        self.lbl_plddt_cutoff.setText(self._tr("lbl_plddt_cutoff"))
         self.btn_build_cartoon.setText(self._tr("btn_build_cartoon"))
 
         self.lbl_mol_style.setText(self._tr("lbl_mol_style"))
@@ -749,6 +781,7 @@ class Protein3MFTool(ToolInstance):
         self.radio_longest_edge.setText(self._tr("radio_longest_edge"))
         self.radio_scale.setText(self._tr("radio_scale"))
         self.chk_smooth.setText(self._tr("chk_smooth"))
+        self.chk_remove_cavities.setText(self._tr("chk_remove_cavities"))
         self.lbl_smooth_mm.setText(self._tr("suffix_mm"))
         self.chk_carry_colors.setText(self._tr("chk_carry_colors"))
         self.chk_merge_colors.setText(self._tr("chk_merge_colors"))
@@ -757,6 +790,7 @@ class Protein3MFTool(ToolInstance):
         self.btn_preview_cost.setText(self._tr("btn_preview_cost"))
         self.lbl_parts_mode.setText(self._tr("lbl_parts_mode"))
         self.lbl_slicer_mode.setText(self._tr("lbl_slicer_mode"))
+        self.lbl_auto_orient.setText(self._tr("lbl_auto_orient"))
 
         self.combo_parts.blockSignals(True)
         for i, k in enumerate(("parts_single", "parts_per_chain", "parts_per_model")):
@@ -768,11 +802,17 @@ class Protein3MFTool(ToolInstance):
             self.combo_slicer.setItemText(i, self._tr(k))
         self.combo_slicer.blockSignals(False)
 
+        self.combo_auto_orient.blockSignals(True)
+        for i, k in enumerate(("orient_off", "orient_min_toolchanges", "orient_min_support")):
+            self.combo_auto_orient.setItemText(i, self._tr(k))
+        self.combo_auto_orient.blockSignals(False)
+
         self.chk_print_check.setText(self._tr("chk_print_check"))
         self.lbl_export_dir.setText(self._tr("lbl_export_dir"))
         self.btn_browse_dir.setText(self._tr("btn_browse"))
         self.btn_export_3mf.setText(self._tr("btn_export_3mf"))
         self.btn_one_click_all.setText(self._tr("btn_one_click"))
+        self.btn_order_pdbprint.setText(self._tr("btn_order_pdbprint"))
 
         if self.current_colors:
             self._rebuild_swatches()
@@ -908,6 +948,8 @@ class Protein3MFTool(ToolInstance):
             self._inline_colors["disulfide"] = str(p.get("disulfide_color", "#FACC15"))
             self.chk_autostruts.setChecked(bool(p.get("enable_autostruts", True)))
             self.chk_keep_ligands.setChecked(bool(p.get("keep_ligands", True)))
+            self.chk_trim_plddt.setChecked(bool(p.get("trim_low_plddt", False)))
+            self.spin_plddt_cutoff.setValue(float(p.get("plddt_cutoff", 50.0)))
 
             ms_idx = self.combo_mol_style.findData(p.get("mol_style", "ball_stick"))
             if ms_idx >= 0:
@@ -947,6 +989,7 @@ class Protein3MFTool(ToolInstance):
             self.spin_scale.setValue(float(p.get("export_scale", 1.0)))
             self.chk_smooth.setChecked(bool(p.get("export_smooth", True)))
             self.spin_smooth_mm.setValue(float(p.get("export_smooth_mm", 0.05)))
+            self.chk_remove_cavities.setChecked(bool(p.get("export_remove_cavities", True)))
             self.chk_carry_colors.setChecked(bool(p.get("export_colors", True)))
             self.chk_merge_colors.setChecked(bool(p.get("export_merge", False)))
             self.spin_merge_count.setValue(int(p.get("export_merge_count", 8)))
@@ -958,6 +1001,9 @@ class Protein3MFTool(ToolInstance):
             s_idx = self.combo_slicer.findData(p.get("export_slicer", "bambu"))
             if s_idx >= 0:
                 self.combo_slicer.setCurrentIndex(s_idx)
+            o_idx = self.combo_auto_orient.findData(p.get("export_auto_orient", "off"))
+            if o_idx >= 0:
+                self.combo_auto_orient.setCurrentIndex(o_idx)
 
             self.chk_print_check.setChecked(bool(p.get("export_check", True)))
             self.edit_export_dir.setText(p.get("export_dir") or DEFAULT_UI_PREFS["export_dir"])
@@ -991,6 +1037,8 @@ class Protein3MFTool(ToolInstance):
             "disulfide_color": self._inline_colors["disulfide"],
             "enable_autostruts": bool(self.chk_autostruts.isChecked()),
             "keep_ligands": bool(self.chk_keep_ligands.isChecked()),
+            "trim_low_plddt": bool(self.chk_trim_plddt.isChecked()),
+            "plddt_cutoff": round(float(self.spin_plddt_cutoff.value()), 1),
             "mol_style": self.combo_mol_style.currentData() or "ball_stick",
             "mol_keep_h": bool(self.chk_keep_h.isChecked()),
             "mol_atom_scale": round(float(self.spin_atom_scale.value()), 2),
@@ -1015,6 +1063,7 @@ class Protein3MFTool(ToolInstance):
             "export_scale": round(float(self.spin_scale.value()), 3),
             "export_smooth": bool(self.chk_smooth.isChecked()),
             "export_smooth_mm": round(float(self.spin_smooth_mm.value()), 3),
+            "export_remove_cavities": bool(self.chk_remove_cavities.isChecked()),
             "export_colors": bool(self.chk_carry_colors.isChecked()),
             "export_merge": bool(self.chk_merge_colors.isChecked()),
             "export_merge_count": int(self.spin_merge_count.value()),
@@ -1022,6 +1071,7 @@ class Protein3MFTool(ToolInstance):
             "export_parts": self.combo_parts.currentData() or "single",
             "export_slicer": self.combo_slicer.currentData() or "bambu",
             "export_check": bool(self.chk_print_check.isChecked()),
+            "export_auto_orient": self.combo_auto_orient.currentData() or "off",
         })
         save_ui_prefs(self.prefs)
 
@@ -1029,6 +1079,7 @@ class Protein3MFTool(ToolInstance):
         for w in (
             self.spin_dist, self.spin_probe, self.spin_grid, self.spin_zone,
             self.spin_c_width, self.spin_c_thick, self.spin_c_coil, self.spin_hbond_mm,
+            self.spin_plddt_cutoff,
             self.spin_atom_scale, self.spin_h_scale, self.spin_bond_r,
             self.spin_split_offset, self.spin_mag_diam, self.spin_mag_depth,
             self.spin_mag_tol, self.spin_mag_pairs,
@@ -1038,16 +1089,17 @@ class Protein3MFTool(ToolInstance):
         for cb in (
             self.combo_strategy, self.combo_hbond, self.combo_mol_style,
             self.combo_aromatic, self.combo_split_axis, self.combo_mag_engine,
-            self.combo_parts, self.combo_slicer,
+            self.combo_parts, self.combo_slicer, self.combo_auto_orient,
         ):
             cb.currentIndexChanged.connect(self._persist_current_state)
         self.tab_builder.currentChanged.connect(self._persist_current_state)
         for chk in (
             self.chk_clean_lig, self.chk_auto_reproject, self.chk_disulfide,
-            self.chk_autostruts, self.chk_keep_ligands, self.chk_keep_h,
+            self.chk_autostruts, self.chk_keep_ligands, self.chk_trim_plddt, self.chk_keep_h,
             self.chk_multi_bonds, self.chk_cpk_colors,
             self.chk_magnet_enable, self.chk_split_enable,
             self.radio_longest_edge, self.radio_scale, self.chk_smooth,
+            self.chk_remove_cavities,
             self.chk_carry_colors, self.chk_merge_colors, self.chk_snap_palette,
             self.chk_print_check,
         ):
@@ -1402,6 +1454,8 @@ class Protein3MFTool(ToolInstance):
                 enable_autostruts=bool(self.chk_autostruts.isChecked()),
                 keep_ligands=bool(self.chk_keep_ligands.isChecked()),
                 target_longest_edge_mm=longest,
+                trim_low_plddt=bool(self.chk_trim_plddt.isChecked()),
+                plddt_cutoff=float(self.spin_plddt_cutoff.value()),
             )
             self.lbl_status.setText(
                 self._tr(
@@ -1521,7 +1575,17 @@ class Protein3MFTool(ToolInstance):
         clear_magnet_preview(self.session)
         self.lbl_status.setText(self._tr("status_mag_cleared"))
 
-    def _prepare_export_parts(self, with_magnets=False):
+    def _set_stage(self, key):
+        self.lbl_status.setText(self._tr(key))
+        QtWidgets.QApplication.processEvents()
+
+    def _open_pdbprint_cloud(self):
+        slicer = self.combo_slicer.currentData() or "bambu"
+        url = f"https://pdbprint.com/?source=chimerax&version=0.4.0&slicer={slicer}"
+        QtGui.QDesktopServices.openUrl(QtCore.QUrl(url))
+        self.lbl_status.setText(self._tr("status_cloud_opened"))
+
+    def _prepare_export_parts(self, with_magnets=False, update_status=False):
         parts_mode = self.combo_parts.currentData() or "single"
         want_split = bool(self.chk_split_enable.isChecked())
         want_mag = bool(self.chk_magnet_enable.isChecked())
@@ -1532,6 +1596,8 @@ class Protein3MFTool(ToolInstance):
         scale = float(self.spin_scale.value()) if self.radio_scale.isChecked() else None
         carry = bool(self.chk_carry_colors.isChecked())
 
+        if update_status:
+            self._set_stage("stage_extract")
         parts = extract_scene_parts(
             self.session,
             parts_mode=parts_mode,
@@ -1542,18 +1608,25 @@ class Protein3MFTool(ToolInstance):
         if not parts:
             return ([], {}, None) if with_magnets else []
 
+        if update_status:
+            self._set_stage("stage_clean")
         parts = process_parts(
             parts,
             smooth=bool(self.chk_smooth.isChecked()),
             max_flat_mm=float(self.spin_smooth_mm.value()),
+            remove_cavities=bool(self.chk_remove_cavities.isChecked()),
         )
 
         if carry:
+            if update_status:
+                self._set_stage("stage_color")
             target_pal = list(self.current_colors) if self.chk_snap_palette.isChecked() else None
             max_c = int(self.spin_merge_count.value()) if self.chk_merge_colors.isChecked() else None
             if target_pal or max_c:
                 parts, _ = apply_color_quantization(parts, max_colors=max_c, target_palette_hex=target_pal)
 
+        if update_status:
+            self._set_stage("stage_orient")
         neg_map = {}
         mag_stats = None
         if want_split or want_mag:
@@ -1576,6 +1649,26 @@ class Protein3MFTool(ToolInstance):
                     spec,
                     engine=self.combo_mag_engine.currentData() or "auto",
                 )
+
+        orient_mode = self.combo_auto_orient.currentData() or "off"
+        if orient_mode != "off":
+            parts, R, orient_stats = optimize_parts_orientation(parts, mode=orient_mode, layer_height_mm=0.20)
+            shift = orient_stats.get("shift")
+            if neg_map and shift is not None:
+                shift_arr = np.asarray(shift, dtype=np.float64)
+                rot_neg_map = {}
+                for pidx, cavs in neg_map.items():
+                    rot_cavs = []
+                    for cav in cavs:
+                        rv = (cav.vertices.astype(np.float64) @ R.T - shift_arr).astype(np.float32)
+                        rot_cavs.append(PartMesh(
+                            name=cav.name,
+                            vertices=rv,
+                            triangles=cav.triangles.copy(),
+                            tri_rgb=cav.tri_rgb.copy(),
+                        ))
+                    rot_neg_map[pidx] = rot_cavs
+                neg_map = rot_neg_map
 
         if with_magnets:
             return parts, neg_map, mag_stats
@@ -1648,7 +1741,7 @@ class Protein3MFTool(ToolInstance):
         QtWidgets.QApplication.processEvents()
         t0 = time.perf_counter()
         try:
-            parts, neg_map, mag_stats = self._prepare_export_parts(with_magnets=True)
+            parts, neg_map, mag_stats = self._prepare_export_parts(with_magnets=True, update_status=True)
             if not parts:
                 QtWidgets.QMessageBox.warning(self.tool_window.ui_area, self._tr("warn_title"), self._tr("warn_no_mesh"))
                 return
@@ -1657,6 +1750,7 @@ class Protein3MFTool(ToolInstance):
                 p_rep = analyze_printability(parts, lang=self.lang)
                 self.session.logger.info(p_rep["html"], is_html=True)
 
+            self._set_stage("stage_write")
             res = export_parts_to_3mf(
                 parts,
                 save_path,

@@ -180,6 +180,61 @@ def _detect_autostruts(struct_obj, keep_ligands=True):
     return struts
 
 
+def trim_low_plddt_residues(session, struct_obj, cutoff=50.0):
+    """Trim disordered AlphaFold low-pLDDT tails while protecting X-ray crystal B-factors."""
+    poly_res = [r for r in struct_obj.residues if r is not None and r.polymer_type != 0 and len(r.atoms) > 0]
+    if not poly_res:
+        return {"trimmed": 0, "remaining": 0, "skipped_reason": "no_polymer"}
+
+    all_bfs = []
+    ss_bfs = []
+    coil_bfs = []
+    res_means = []
+    for r in poly_res:
+        bfs = [float(a.bfactor) for a in r.atoms if a.bfactor is not None]
+        if not bfs:
+            continue
+        m_bf = float(np.mean(bfs))
+        all_bfs.extend(bfs)
+        res_means.append((r, m_bf))
+        if getattr(r, "ss_type", 0) != 0:
+            ss_bfs.extend(bfs)
+        else:
+            coil_bfs.extend(bfs)
+
+    if not all_bfs:
+        return {"trimmed": 0, "remaining": len(poly_res), "skipped_reason": "no_bfactor"}
+
+    min_bf = float(min(all_bfs))
+    max_bf = float(max(all_bfs))
+    if max_bf > 100.5 or min_bf < 0.0:
+        return {"trimmed": 0, "remaining": len(poly_res), "skipped_reason": "non_plddt_range"}
+
+    if ss_bfs and coil_bfs:
+        mean_ss = float(np.mean(ss_bfs))
+        mean_coil = float(np.mean(coil_bfs))
+        # In crystal structures, ordered helix/sheet cores have lower B-factor than coil loops
+        if mean_ss < mean_coil - 3.0:
+            return {"trimmed": 0, "remaining": len(poly_res), "skipped_reason": "crystal_bfactor"}
+
+    low_res = [r for r, m_bf in res_means if m_bf < float(cutoff)]
+    if not low_res or len(low_res) >= len(res_means):
+        return {"trimmed": 0, "remaining": len(poly_res), "skipped_reason": "nothing_trimmed"}
+
+    from chimerax.atomic import Atoms
+    atoms_to_del = []
+    for r in low_res:
+        atoms_to_del.extend(list(r.atoms))
+    if atoms_to_del:
+        Atoms(atoms_to_del).delete()
+
+    return {
+        "trimmed": len(low_res),
+        "remaining": len(res_means) - len(low_res),
+        "skipped_reason": None,
+    }
+
+
 def build_printable_cartoon(
     session,
     struct_obj,
@@ -195,10 +250,16 @@ def build_printable_cartoon(
     strut_color="#94A3B8",
     keep_ligands=True,
     target_longest_edge_mm=120.0,
+    trim_low_plddt=False,
+    plddt_cutoff=50.0,
 ):
     """Apply print-thickened cartoon style and add watertight H-bond, Disulfide, and Auto-Strut meshes."""
     mid = struct_obj.id_string
     clear_print_helper_models(session, prefixes=("Print_",))
+
+    trim_info = {"trimmed": 0, "remaining": len(struct_obj.residues), "skipped_reason": None}
+    if trim_low_plddt:
+        trim_info = trim_low_plddt_residues(session, struct_obj, cutoff=plddt_cutoff)
 
     run(session, f"delete #{mid} & solvent", log=False)
     if not keep_ligands:
@@ -270,5 +331,7 @@ def build_printable_cartoon(
         "n_hbonds": len(hb_pairs),
         "n_disulfides": len(ss_pairs),
         "n_autostruts": len(auto_pairs),
+        "n_trimmed": trim_info.get("trimmed", 0),
+        "trim_skipped": trim_info.get("skipped_reason"),
         "strut_radius_A": round(strut_rad_a, 3),
     }

@@ -7,7 +7,7 @@ from xml.sax.saxutils import escape
 
 import numpy as np
 
-from .color_quant import rgb_to_hex
+from .color_quant import apply_color_quantization, rgb_to_hex
 
 _CONTENT_TYPES_XML = """<?xml version="1.0" encoding="UTF-8"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/contenttypes">
@@ -24,10 +24,28 @@ _RELS_XML = """<?xml version="1.0" encoding="UTF-8"?>
 """
 
 
-def _mesh_xml_block(obj_id, obj_name, vertices, triangles, tri_color_indices, pid=1):
+def extruder_paint_code(slot_idx):
+    """Return Bambu/Orca/Prusa nibble-encoded paint_color string for 0-based extruder index."""
+    idx = int(slot_idx)
+    if idx <= 0:
+        return "4"
+    if idx == 1:
+        return "8"
+    if idx <= 14:
+        return f"{idx - 2:X}C"
+    return "4"
+
+
+def _mesh_xml_block(obj_id, obj_name, vertices, triangles, tri_color_indices, pid=1, paint_attr_name=None):
     """Build one <object type='model'> block fast via string joins."""
     v_lines = [f'<vertex x="{x:.4f}" y="{y:.4f}" z="{z:.4f}"/>' for x, y, z in vertices]
-    if tri_color_indices is not None:
+    if tri_color_indices is not None and paint_attr_name:
+        lut = [extruder_paint_code(i) for i in range(15)]
+        t_lines = [
+            f'<triangle v1="{a}" v2="{b}" v3="{c}" pid="{pid}" p1="{ci}" {paint_attr_name}="{lut[ci] if ci < 15 else "4"}"/>'
+            for (a, b, c), ci in zip(triangles.tolist(), tri_color_indices.tolist())
+        ]
+    elif tri_color_indices is not None:
         t_lines = [
             f'<triangle v1="{a}" v2="{b}" v3="{c}" pid="{pid}" p1="{ci}"/>'
             for (a, b, c), ci in zip(triangles.tolist(), tri_color_indices.tolist())
@@ -58,16 +76,29 @@ def export_parts_to_3mf(parts, output_path, slicer="bambu", carry_colors=True, n
     Write PartMesh list to a valid 3MF 1.2.3 archive.
 
     slicer:
-      - 'bambu': splits multi-color parts into per-color sub-objects inside an assembly,
-                 emitting Metadata/model_settings.config (1-based extruder assignment) and
-                 Metadata/project_settings.config (filament_colour hex table).
-      - 'prusa': writes single mesh per part with 3MF Materials colors + Slic3r_PE_model.config.
+      - 'bambu': writes a SINGLE closed mesh per part with `paint_color` per triangle
+                 (no per-color mesh splitting), emitting Metadata/model_settings.config
+                 and Metadata/project_settings.config (filament_colour hex array).
+                 Uses an assembly only when `negative_parts_map` provides magnet cavities.
+      - 'prusa': writes a single closed mesh per part with `slic3rpe:mmu_segmentation`
+                 + 3MF Materials colors + Slic3r_PE_model.config.
       - 'standard': pure Core + Materials 3MF 1.2.3.
     """
     if not parts:
         raise ValueError("No parts to export")
 
     os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
+
+    # Bambu/Orca/Prusa MMU paint encoding supports up to 15 filament slots cleanly
+    if carry_colors and slicer in ("bambu", "prusa"):
+        raw_rgb = np.vstack([p.tri_rgb for p in parts])
+        raw_packed = (
+            (raw_rgb[:, 0].astype(np.uint32) << 16)
+            | (raw_rgb[:, 1].astype(np.uint32) << 8)
+            | raw_rgb[:, 2].astype(np.uint32)
+        )
+        if len(np.unique(raw_packed)) > 15:
+            parts, _ = apply_color_quantization(parts, max_colors=15)
 
     # Build global unique color table (0..C-1)
     all_rgb = np.vstack([p.tri_rgb for p in parts])
@@ -78,14 +109,17 @@ def export_parts_to_3mf(parts, output_path, slicer="bambu", carry_colors=True, n
     )
     uniq_packed, first_idx, _ = np.unique(packed, return_index=True, return_inverse=True)
     palette_hex = [rgb_to_hex(all_rgb[i]) for i in first_idx]
-    packed_to_slot = {int(pk): idx for idx, pk in enumerate(uniq_packed.tolist())}
 
+    slicer_ns = (
+        '\n       xmlns:slic3rpe="http://schemas.slic3r.org/3mf/2017/06"'
+        if slicer == "prusa" else ""
+    )
     model_chunks = [
         '<?xml version="1.0" encoding="UTF-8"?>\n',
         '<model unit="millimeter" xml:lang="en-US"\n',
         '       xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"\n',
-        '       xmlns:m="http://schemas.microsoft.com/3dmanufacturing/material/2015/02">\n',
-        '  <metadata name="Application">ChimeraX-Protein3MF</metadata>\n',
+        f'       xmlns:m="http://schemas.microsoft.com/3dmanufacturing/material/2015/02"{slicer_ns}>\n',
+        '  <metadata name="Application">ChimeraX-PDBPrint</metadata>\n',
         '  <resources>\n',
     ]
 
@@ -109,61 +143,43 @@ def export_parts_to_3mf(parts, output_path, slicer="bambu", carry_colors=True, n
         )
         p_color_idx = np.searchsorted(uniq_packed, p_packed).astype(np.int32)
         cavs = neg_map.get(part_idx, [])
+        c_idx = p_color_idx if (carry_colors and len(palette_hex) >= 1) else None
 
-        if slicer == "bambu" and ((carry_colors and len(palette_hex) >= 1) or cavs):
-            sub_ids = []
-            bambu_parts_xml = []
-            if carry_colors and len(palette_hex) >= 1:
-                present_slots = np.unique(p_color_idx).tolist()
-                for slot_idx in present_slots:
-                    mask = p_color_idx == slot_idx
-                    sv, st = _compact_submesh(part.vertices, part.triangles[mask])
-                    sub_id = next_id
-                    next_id += 1
-                    sub_name = f"{part.name}_slot{slot_idx + 1}_{palette_hex[slot_idx]}"
-                    c_arr = np.full(len(st), slot_idx, dtype=np.int32)
-                    model_chunks.append(_mesh_xml_block(sub_id, sub_name, sv, st, c_arr, pid=1))
-                    sub_ids.append(sub_id)
-                    bambu_parts_xml.append(
-                        f'    <part id="{sub_id}" subtype="normal_part">\n'
-                        f'      <metadata key="name" value="{escape(sub_name)}"/>\n'
-                        f'      <metadata key="extruder" value="{slot_idx + 1}"/>\n'
-                        f'    </part>\n'
-                    )
-            else:
-                present_slots = [0]
-                sub_id = next_id
-                next_id += 1
-                model_chunks.append(_mesh_xml_block(sub_id, part.name, part.vertices, part.triangles, None, pid=1))
-                sub_ids.append(sub_id)
-                bambu_parts_xml.append(
-                    f'    <part id="{sub_id}" subtype="normal_part">\n'
-                    f'      <metadata key="name" value="{escape(part.name)}"/>\n'
-                    f'      <metadata key="extruder" value="1"/>\n'
-                    f'    </part>\n'
-                )
+        if slicer == "bambu":
+            main_id = next_id
+            next_id += 1
+            paint_attr = "paint_color" if c_idx is not None else None
+            model_chunks.append(
+                _mesh_xml_block(main_id, part.name, part.vertices, part.triangles, c_idx, pid=1, paint_attr_name=paint_attr)
+            )
+            bambu_parts_xml = [
+                f'    <part id="{main_id}" subtype="normal_part">\n'
+                f'      <metadata key="name" value="{escape(part.name)}"/>\n'
+                f'      <metadata key="extruder" value="1"/>\n'
+                f'    </part>\n'
+            ]
 
-            for cav in cavs:
-                cav_id = next_id
-                next_id += 1
-                model_chunks.append(_mesh_xml_block(cav_id, cav.name, cav.vertices, cav.triangles, None, pid=1))
-                sub_ids.append(cav_id)
-                bambu_parts_xml.append(
-                    f'    <part id="{cav_id}" subtype="negative_part">\n'
-                    f'      <metadata key="name" value="{escape(cav.name)}"/>\n'
-                    f'    </part>\n'
-                )
-
-            if len(sub_ids) == 1:
-                build_items.append(sub_ids[0])
+            if not cavs:
+                build_items.append(main_id)
                 bambu_obj_blocks.append(
-                    f'  <object id="{sub_ids[0]}">\n'
+                    f'  <object id="{main_id}">\n'
                     f'    <metadata key="name" value="{escape(part.name)}"/>\n'
-                    f'    <metadata key="extruder" value="{present_slots[0] + 1}"/>\n'
+                    f'    <metadata key="extruder" value="1"/>\n'
                     + "".join(bambu_parts_xml)
                     + '  </object>\n'
                 )
             else:
+                sub_ids = [main_id]
+                for cav in cavs:
+                    cav_id = next_id
+                    next_id += 1
+                    model_chunks.append(_mesh_xml_block(cav_id, cav.name, cav.vertices, cav.triangles, None, pid=1))
+                    sub_ids.append(cav_id)
+                    bambu_parts_xml.append(
+                        f'    <part id="{cav_id}" subtype="negative_part">\n'
+                        f'      <metadata key="name" value="{escape(cav.name)}"/>\n'
+                        f'    </part>\n'
+                    )
                 asm_id = next_id
                 next_id += 1
                 comp_xml = "".join(f'        <component objectid="{sid}"/>\n' for sid in sub_ids)
@@ -183,8 +199,10 @@ def export_parts_to_3mf(parts, output_path, slicer="bambu", carry_colors=True, n
         else:
             oid = next_id
             next_id += 1
-            c_idx = p_color_idx if carry_colors and palette_hex else None
-            model_chunks.append(_mesh_xml_block(oid, part.name, part.vertices, part.triangles, c_idx, pid=1))
+            paint_attr = "slic3rpe:mmu_segmentation" if (slicer == "prusa" and c_idx is not None) else None
+            model_chunks.append(
+                _mesh_xml_block(oid, part.name, part.vertices, part.triangles, c_idx, pid=1, paint_attr_name=paint_attr)
+            )
             build_items.append(oid)
             if slicer == "prusa":
                 prusa_obj_blocks.append(

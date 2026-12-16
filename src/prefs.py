@@ -5,9 +5,12 @@ import os
 
 from .i18n import I18N
 
-CONFIG_DIR = os.path.join(os.path.expanduser("~"), ".chimerax_protein3mf")
+CONFIG_DIR = os.path.join(os.path.expanduser("~"), ".chimerax_pdbprint")
 PALETTE_FILE = os.path.join(CONFIG_DIR, "palettes.json")
 PREFS_FILE = os.path.join(CONFIG_DIR, "ui_prefs.json")
+LEGACY_CONFIG_DIRS = [
+    os.path.join(os.path.expanduser("~"), ".chimerax_protein3mf"),
+]
 LEGACY_PALETTE_FILE = r"C:\ChimeraX_Plugins\h3c_palettes.json"
 
 DEFAULT_PALETTES = {
@@ -86,6 +89,8 @@ DEFAULT_UI_PREFS = {
     "disulfide_color": "#FACC15",
     "enable_autostruts": True,
     "keep_ligands": True,
+    "trim_low_plddt": False,
+    "plddt_cutoff": 50.0,
     "mol_style": "ball_stick",
     "mol_keep_h": True,
     "mol_atom_scale": 0.45,
@@ -117,18 +122,32 @@ DEFAULT_UI_PREFS = {
     "export_parts": "single",
     "export_slicer": "bambu",
     "export_check": True,
+    "export_remove_cavities": True,
+    "export_auto_orient": "off",
 }
 
 
-def load_ui_prefs(prefs_path=None):
+def _find_legacy_file(filename, legacy_dirs=None):
+    dirs = legacy_dirs if legacy_dirs is not None else LEGACY_CONFIG_DIRS
+    for d in dirs:
+        cand = os.path.join(d, filename)
+        if os.path.exists(cand):
+            return cand
+    return None
+
+
+def load_ui_prefs(prefs_path=None, legacy_dirs=None):
     path = prefs_path or PREFS_FILE
     defaults = dict(DEFAULT_UI_PREFS)
-    if os.path.exists(path):
+    src_path = path if os.path.exists(path) else _find_legacy_file("ui_prefs.json", legacy_dirs=legacy_dirs)
+    if src_path and os.path.exists(src_path):
         try:
-            with open(path, "r", encoding="utf-8") as f:
+            with open(src_path, "r", encoding="utf-8") as f:
                 data = json.load(f)
             if isinstance(data, dict):
                 defaults.update(data)
+            if src_path != path:
+                save_ui_prefs(defaults, prefs_path=path)
         except Exception:
             pass
     if defaults.get("lang") not in I18N:
@@ -143,19 +162,22 @@ def save_ui_prefs(prefs, prefs_path=None):
         json.dump(prefs, f, ensure_ascii=False, indent=2)
 
 
-def load_palettes(palettes_path=None):
+def load_palettes(palettes_path=None, legacy_dirs=None):
     path = palettes_path or PALETTE_FILE
-    if not os.path.exists(path) and os.path.exists(LEGACY_PALETTE_FILE):
-        try:
-            with open(LEGACY_PALETTE_FILE, "r", encoding="utf-8") as f:
-                legacy = json.load(f)
-            if isinstance(legacy, dict) and legacy:
-                merged = dict(DEFAULT_PALETTES)
-                merged.update(legacy)
-                save_palettes(merged, palettes_path=path)
-                return merged
-        except Exception:
-            pass
+    if not os.path.exists(path):
+        legacy_p = _find_legacy_file("palettes.json", legacy_dirs=legacy_dirs)
+        candidates = [c for c in (legacy_p, LEGACY_PALETTE_FILE) if c and os.path.exists(c)]
+        for cand in candidates:
+            try:
+                with open(cand, "r", encoding="utf-8") as f:
+                    legacy = json.load(f)
+                if isinstance(legacy, dict) and legacy:
+                    merged = {k: list(v) for k, v in DEFAULT_PALETTES.items()}
+                    merged.update(legacy)
+                    save_palettes(merged, palettes_path=path)
+                    return merged
+            except Exception:
+                pass
 
     if os.path.exists(path):
         try:

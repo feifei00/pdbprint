@@ -3,6 +3,7 @@
 import numpy as np
 from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
+from scipy.spatial import cKDTree
 
 from .mesh_extract import PartMesh
 
@@ -157,19 +158,162 @@ def subdivide_for_smoothness(vertices, triangles, tri_rgb, max_flat_mm=0.05, max
     return v, t, c
 
 
-def process_parts(parts, smooth=True, max_flat_mm=0.05):
-    """Weld and optionally smooth all PartMesh instances."""
+def _shell_components_stats(vertices, triangles):
+    """Split vertices/triangles into vertex-connected shells with signed volume and bbox."""
+    if len(vertices) == 0 or len(triangles) == 0:
+        return [], np.zeros(0, dtype=np.int32)
+    rows = np.concatenate([
+        triangles[:, 0], triangles[:, 1], triangles[:, 1],
+        triangles[:, 2], triangles[:, 2], triangles[:, 0],
+    ])
+    cols = np.concatenate([
+        triangles[:, 1], triangles[:, 0], triangles[:, 2],
+        triangles[:, 1], triangles[:, 0], triangles[:, 2],
+    ])
+    adj = coo_matrix((np.ones(len(rows)), (rows, cols)), shape=(len(vertices), len(vertices)))
+    n_comp, comp_labels = connected_components(adj, directed=False)
+    tri_comp = comp_labels[triangles[:, 0]]
+
+    shells = []
+    for cid in range(n_comp):
+        mask = tri_comp == cid
+        if not np.any(mask):
+            continue
+        sub_t = triangles[mask]
+        v0 = vertices[sub_t[:, 0]]
+        v1 = vertices[sub_t[:, 1]]
+        v2 = vertices[sub_t[:, 2]]
+        vol = float(np.sum(np.einsum("ij,ij->i", v0, np.cross(v1, v2))) / 6.0)
+        used_v = np.unique(sub_t.ravel())
+        pts = vertices[used_v]
+        shells.append({
+            "cid": cid,
+            "mask": mask,
+            "vol": vol,
+            "min": pts.min(axis=0),
+            "max": pts.max(axis=0),
+            "sub_t": sub_t,
+            "pts": pts,
+        })
+    return shells, tri_comp
+
+
+def _cavity_shell_cids(shells):
+    """Identify closed negative-volume shells enclosed inside any positive-volume shell."""
+    pos_boxes = [(s["min"], s["max"]) for s in shells if s["vol"] > 1e-6]
+    if not pos_boxes:
+        return set()
+    cav_cids = set()
+    for s in shells:
+        if s["vol"] >= -1e-6:
+            continue
+        cmin, cmax = s["min"], s["max"]
+        for pmin, pmax in pos_boxes:
+            if np.all(cmin >= pmin - 1e-4) and np.all(cmax <= pmax + 1e-4):
+                cav_cids.add(s["cid"])
+                break
+    return cav_cids
+
+
+def remove_interior_cavities(vertices, triangles, tri_rgb):
+    """Remove trapped interior negative-volume voids enclosed inside positive outer shells."""
+    shells, tri_comp = _shell_components_stats(vertices, triangles)
+    if len(shells) <= 1:
+        return vertices, triangles, tri_rgb, 0
+
+    cav_cids = _cavity_shell_cids(shells)
+    if not cav_cids:
+        return vertices, triangles, tri_rgb, 0
+
+    keep_mask = ~np.isin(tri_comp, list(cav_cids))
+    kept_t = triangles[keep_mask]
+    kept_rgb = tri_rgb[keep_mask]
+    if len(kept_t) == 0:
+        return vertices, triangles, tri_rgb, 0
+
+    used_v, final_inv = np.unique(kept_t.ravel(), return_inverse=True)
+    return vertices[used_v], final_inv.reshape(-1, 3).astype(np.int32), kept_rgb, len(cav_cids)
+
+
+def _sample_shell_surface_pts(vertices, sub_t, step_mm=0.40, max_pts=20000):
+    """Sample shell vertices + dense points along long edges/centroids for proximity check."""
+    used_v = np.unique(sub_t.ravel())
+    pts = [vertices[used_v]]
+    if len(sub_t) <= 8000:
+        v0 = vertices[sub_t[:, 0]]
+        v1 = vertices[sub_t[:, 1]]
+        v2 = vertices[sub_t[:, 2]]
+        pts.append((v0 + v1 + v2) / 3.0)
+        # Sample along edges longer than step_mm so intersecting bond cylinders meet atom walls
+        edges = np.unique(np.sort(np.vstack([sub_t[:, [0, 1]], sub_t[:, [1, 2]], sub_t[:, [2, 0]]]), axis=1), axis=0)
+        p_a = vertices[edges[:, 0]]
+        p_b = vertices[edges[:, 1]]
+        lens = np.linalg.norm(p_b - p_a, axis=1)
+        long_mask = lens > step_mm
+        if np.any(long_mask):
+            max_seg = int(min(24, np.ceil(lens[long_mask].max() / step_mm)))
+            if max_seg >= 2:
+                ts = np.linspace(0.0, 1.0, max_seg + 1, dtype=np.float32)[1:-1]
+                extra = p_a[long_mask][:, None, :] + ts[None, :, None] * (p_b[long_mask] - p_a[long_mask])[:, None, :]
+                pts.append(extra.reshape(-1, 3))
+    out = np.vstack(pts)
+    if len(out) > max_pts:
+        step = max(1, len(out) // max_pts)
+        out = out[::step]
+    return out
+
+
+def _count_printed_bodies(solid_shells, proximity_mm=0.45):
+    """Group solid shells whose surfaces come within `proximity_mm` via union-find."""
+    n = len(solid_shells)
+    if n <= 1:
+        return n
+    parent = list(range(n))
+
+    def _find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def _union(a, b):
+        ra, rb = _find(a), _find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    trees = {}
+    for i in range(n):
+        si = solid_shells[i]
+        for j in range(i + 1, n):
+            if _find(i) == _find(j):
+                continue
+            sj = solid_shells[j]
+            if not (np.all(si["max"] + proximity_mm >= sj["min"]) and np.all(sj["max"] + proximity_mm >= si["min"])):
+                continue
+            if i not in trees:
+                trees[i] = cKDTree(si["sample_pts"])
+            dists, _ = trees[i].query(sj["sample_pts"], distance_upper_bound=proximity_mm)
+            if np.any(dists <= proximity_mm):
+                _union(i, j)
+
+    return len({_find(i) for i in range(n)})
+
+
+def process_parts(parts, smooth=True, max_flat_mm=0.05, remove_cavities=True):
+    """Weld, optionally remove interior negative-volume cavities, and smooth all PartMesh instances."""
     out = []
     for p in parts:
         v, t, c = clean_mesh(p.vertices, p.triangles, p.tri_rgb)
+        if remove_cavities:
+            v, t, c, _ = remove_interior_cavities(v, t, c)
         if smooth and max_flat_mm > 0:
             v, t, c = subdivide_for_smoothness(v, t, c, max_flat_mm=max_flat_mm)
         out.append(PartMesh(name=p.name, vertices=v, triangles=t, tri_rgb=c))
     return out
 
 
-def analyze_printability(parts, lang="zh"):
-    """Compute mesh manifoldness, connected shells, volume/mass, and H3C/P3C bed fit."""
+def analyze_printability(parts, lang="zh", proximity_mm=0.45):
+    """Compute mesh manifoldness, 0.45mm proximity printed bodies, interior cavities, and H3C/P3C bed fit."""
     if not parts:
         return {"ok": False, "html": ""}
 
@@ -180,6 +324,8 @@ def analyze_printability(parts, lang="zh"):
     boundary_edges = 0
     nonmanifold_edges = 0
     total_shells = 0
+    interior_cavities = 0
+    solid_shells = []
 
     g_min = np.min([p.vertices.min(axis=0) for p in parts], axis=0)
     g_max = np.max([p.vertices.max(axis=0) for p in parts], axis=0)
@@ -205,11 +351,20 @@ def analyze_printability(parts, lang="zh"):
         boundary_edges += int(np.sum(counts == 1))
         nonmanifold_edges += int(np.sum(counts > 2))
 
-        rows = np.concatenate([t[:, 0], t[:, 1], t[:, 1], t[:, 2], t[:, 2], t[:, 0]])
-        cols = np.concatenate([t[:, 1], t[:, 0], t[:, 2], t[:, 1], t[:, 0], t[:, 2]])
-        adj = coo_matrix((np.ones(len(rows)), (rows, cols)), shape=(len(v), len(v)))
-        n_comp, _ = connected_components(adj, directed=False)
-        total_shells += int(n_comp)
+        shells, _ = _shell_components_stats(v, t)
+        total_shells += len(shells)
+        cav_cids = _cavity_shell_cids(shells)
+        interior_cavities += len(cav_cids)
+        for s in shells:
+            if s["cid"] in cav_cids:
+                continue
+            solid_shells.append({
+                "min": s["min"],
+                "max": s["max"],
+                "sample_pts": _sample_shell_surface_pts(v, s["sub_t"], step_mm=min(0.40, proximity_mm)),
+            })
+
+    printed_bodies = _count_printed_bodies(solid_shells, proximity_mm=proximity_mm)
 
     vol_cm3 = abs(total_vol_mm3) / 1000.0
     area_cm2 = total_area_mm2 / 100.0
@@ -239,6 +394,8 @@ def analyze_printability(parts, lang="zh"):
         "boundary_edges": boundary_edges,
         "nonmanifold_edges": nonmanifold_edges,
         "shells": total_shells,
+        "printed_bodies": printed_bodies,
+        "interior_cavities": interior_cavities,
         "n_colors": n_colors,
         "watertight": watertight,
         "fits_h3c": fits_h3c,
@@ -247,31 +404,41 @@ def analyze_printability(parts, lang="zh"):
 
     if lang == "zh":
         dfm_bed = "🟢 P3C/H3C 均适配" if fits_p3c else ("🟡 需路由至 H3C 大床" if fits_h3c else "🔴 超出 H3C 最大尺寸")
-        dfm_shell = "🟢 单一连通体" if total_shells == 1 else f"🟡 {total_shells} 个壳体（请确认已加支撑桥或按零件拆分）"
+        dfm_shell = (
+            f"🟢 单一打印体 (融合 {total_shells} 个壳体)"
+            if printed_bodies == 1
+            else f"🟡 {printed_bodies} 个独立打印体 ({total_shells} 壳体，请确认已加支撑桥或按零件拆分)"
+        )
+        cav_note = f" · 内部空腔 {interior_cavities} 处" if interior_cavities else ""
         dfm_wt = "🟢 水密流形通过" if watertight else f"🟡 开放边 {boundary_edges} / 非流形 {nonmanifold_edges}"
         dfm_col = (
             f"🟢 {n_colors} 色 (P3C 6+1 完美适配)" if n_colors <= 6
             else (f"🟢 {n_colors} 色 (H3C 8+1 完美适配)" if n_colors <= 8 else f"🔴 {n_colors} 色超出 H3C 8色上限，建议合并颜色")
         )
         html = (
-            f"<b>[原生 3MF DFM-01~06 体检报告]</b><br>"
+            f"<b>[PDBPrint 3MF DFM-01~06 体检报告]</b><br>"
             f"• <b>DFM 尺寸匹配</b>: {dims[0]:.1f} × {dims[1]:.1f} × {dims[2]:.1f} mm — {dfm_bed}<br>"
-            f"• <b>DFM 连通孤岛</b>: {len(parts)} 零件 · {total_verts:,} 顶点 · {total_tris:,} 面 — {dfm_shell}<br>"
+            f"• <b>DFM 打印体检测 (0.45mm邻接)</b>: {len(parts)} 零件 · {total_verts:,} 顶点 · {total_tris:,} 面 — {dfm_shell}{cav_note}<br>"
             f"• <b>DFM 色槽通道</b>: {dfm_col}<br>"
             f"• <b>DFM 水密门禁</b>: {dfm_wt} · 表面积 {area_cm2:.1f} cm² · 体积 {vol_cm3:.1f} cm³ (~{pla_g:.1f} g PLA)"
         )
     else:
         dfm_bed = "GREEN (Fits P3C & H3C)" if fits_p3c else ("YELLOW (Route to H3C)" if fits_h3c else "RED (Exceeds H3C)")
-        dfm_shell = "GREEN (Single connected mesh)" if total_shells == 1 else f"YELLOW ({total_shells} shells - verify struts/parts)"
+        dfm_shell = (
+            f"GREEN (1 printed body across {total_shells} shell(s))"
+            if printed_bodies == 1
+            else f"YELLOW ({printed_bodies} separate bodies / {total_shells} shells - verify struts/parts)"
+        )
+        cav_note = f" · {interior_cavities} interior cavity(s)" if interior_cavities else ""
         dfm_wt = "GREEN (Watertight manifold)" if watertight else f"YELLOW (open edges: {boundary_edges}, non-manifold: {nonmanifold_edges})"
         dfm_col = (
             f"GREEN ({n_colors} colors, fits P3C 6+1)" if n_colors <= 6
             else (f"GREEN ({n_colors} colors, fits H3C 8+1)" if n_colors <= 8 else f"RED ({n_colors} colors exceeds H3C 8-color limit)")
         )
         html = (
-            f"<b>[Native 3MF DFM-01..06 Printability Report]</b><br>"
+            f"<b>[PDBPrint 3MF DFM-01..06 Printability Report]</b><br>"
             f"• <b>DFM Bed Fit</b>: {dims[0]:.1f} × {dims[1]:.1f} × {dims[2]:.1f} mm — {dfm_bed}<br>"
-            f"• <b>DFM Shells</b>: {len(parts)} part(s) · {total_verts:,} verts · {total_tris:,} tris — {dfm_shell}<br>"
+            f"• <b>DFM Bodies (0.45mm proximity)</b>: {len(parts)} part(s) · {total_verts:,} verts · {total_tris:,} tris — {dfm_shell}{cav_note}<br>"
             f"• <b>DFM Color Pool</b>: {dfm_col}<br>"
             f"• <b>DFM Manifold Gate</b>: {dfm_wt} · Area {area_cm2:.1f} cm² · Vol {vol_cm3:.1f} cm³ (~{pla_g:.1f} g PLA)"
         )
