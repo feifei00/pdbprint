@@ -98,7 +98,7 @@ def _walk_model_drawings(model, top_model, buckets, key_fn):
     def _walk_drawing_node(d, owner_model):
         if not getattr(d, "display", True):
             return
-        if getattr(d, "name", "") == "Print_MagnetPreview":
+        if getattr(d, "name", "") in ("Print_MagnetPreview", "Print_HBondVerify"):
             return
         geom = _extract_drawing_geometry(d)
         if geom is not None:

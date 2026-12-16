@@ -34,8 +34,8 @@ Multi-color protein and molecular 3D printing studio for **UCSF ChimeraX** and *
 
 ## Quick Start (PyMOL)
 
-1. Download **`PyMOL-PDBPrint-v0.5.0.zip`** (from [dist/](dist) or GitHub Releases).
-2. In PyMOL, open **`Plugin → Plugin Manager → Install New Plugin → Choose file...`** and select `PyMOL-PDBPrint-v0.5.0.zip` (zero external `pip` dependencies; pure NumPy, works even without SciPy).
+1. Download **`PyMOL-PDBPrint-v0.5.1.zip`** (from [dist/](dist) or GitHub Releases).
+2. In PyMOL, open **`Plugin → Plugin Manager → Install New Plugin → Choose file...`** and select `PyMOL-PDBPrint-v0.5.1.zip` (zero external `pip` dependencies; pure NumPy, works even without SciPy).
 3. Launch the studio via **`Plugin → PDBPrint Studio (3D Print 3MF)...`**, or run PyMOL commands:
    - **`pdbprint`** — opens the studio window (bilingual 中文 / EN, background worker + progress bar).
    - **`pdbprint_export out.3mf, selection=all, mode=fused, size_mm=120, grid=0.65`** — one-line headless multi-color `.3mf` export (supports `mode=fused` pure-NumPy watertight Surface Nets or `mode=wrl` to capture Cartoon/Sticks/Spheres).

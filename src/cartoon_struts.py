@@ -10,13 +10,32 @@ from .geom_primitives import attach_colored_surface, hex_to_rgba, make_cylinder,
 
 
 def clear_print_helper_models(session, prefixes=("Print_",)):
-    """Remove previously generated Print_* reinforcement or molecule surfaces."""
-    to_close = [
-        m for m in session.models.list()
-        if any((getattr(m, "name", "") or "").startswith(pfx) for pfx in prefixes)
-    ]
-    if to_close:
-        session.models.close(to_close)
+    """Recursively close all Print_* helper models (Surfaces & PseudobondGroups). Returns closed count."""
+    targets = []
+    seen_ids = set()
+
+    def _collect(m):
+        if m is None or id(m) in seen_ids:
+            return
+        name = getattr(m, "name", "") or ""
+        if any(name.startswith(pfx) for pfx in prefixes):
+            seen_ids.add(id(m))
+            targets.append(m)
+            return
+        for cm in getattr(m, "child_models", lambda: ())():
+            _collect(cm)
+
+    for m in session.models.list():
+        _collect(m)
+
+    pb_mgr = getattr(session, "pb_manager", None)
+    if pb_mgr is not None:
+        for grp in getattr(pb_mgr, "groups", ()) or ():
+            _collect(grp)
+
+    if targets:
+        session.models.close(targets)
+    return len(targets)
 
 
 def _angstrom_per_mm(struct_obj, target_longest_edge_mm=120.0):
@@ -35,60 +54,101 @@ def _backbone_atom(res, atom_name):
     return None
 
 
-def _detect_hbond_pairs(struct_obj, hbond_mode="alpha_beta"):
-    """Detect backbone N-O hydrogen bonds (2.5-3.5 A) filtered by secondary structure."""
+def _detect_hbond_pairs(session, struct_obj, hbond_mode="alpha_beta"):
+    """
+    Detect backbone N-O hydrogen bonds filtered by secondary structure.
+    Uses ChimeraX Mills & Dean `find_hbonds` when available (with cKDTree distance fallback).
+    Returns `(ca_coord_pairs, no_atom_pairs, engine_label)`.
+    """
     if hbond_mode == "off":
-        return []
+        return [], [], "off"
+
+    def _pair_allowed(ri, rj):
+        if ri is None or rj is None or ri is rj:
+            return False
+        if ri.polymer_type != 1 or rj.polymer_type != 1:
+            return False
+        if ri.chain_id == rj.chain_id and abs(int(ri.number) - int(rj.number)) < 3:
+            return False
+        if hbond_mode == "alpha_beta":
+            return bool((ri.is_helix or ri.is_strand) and (rj.is_helix or rj.is_strand))
+        if hbond_mode == "beta_only":
+            return bool(ri.is_strand and rj.is_strand)
+        return True
 
     residues = [r for r in struct_obj.residues if r is not None and r.polymer_type == 1]
+    n_atoms_list, o_atoms_list = [], []
     n_pts, n_res = [], []
     o_pts, o_res = [], []
 
     for r in residues:
-        an = _backbone_atom(r, "N")
-        ao = _backbone_atom(r, "O")
         aca = _backbone_atom(r, "CA")
         if aca is None:
             continue
+        an = _backbone_atom(r, "N")
+        ao = _backbone_atom(r, "O")
         if an is not None:
+            n_atoms_list.append(an)
             n_pts.append(an.coord)
             n_res.append(r)
         if ao is not None:
+            o_atoms_list.append(ao)
             o_pts.append(ao.coord)
             o_res.append(r)
 
-    if not n_pts or not o_pts:
-        return []
+    if not n_atoms_list or not o_atoms_list:
+        return [], [], "none"
+
+    seen_pairs = set()
+    ca_pairs = []
+    no_atom_pairs = []
+
+    try:
+        from chimerax.atomic import Atoms
+        from chimerax.hbonds import find_hbonds
+
+        raw_hbonds = find_hbonds(
+            session,
+            [struct_obj],
+            inter_model=False,
+            intra_model=True,
+            donors=Atoms(n_atoms_list),
+            acceptors=Atoms(o_atoms_list),
+            status=False,
+        )
+        for d_atom, a_atom in raw_hbonds:
+            ri, rj = d_atom.residue, a_atom.residue
+            if not _pair_allowed(ri, rj):
+                continue
+            ci = _backbone_atom(ri, "CA")
+            cj = _backbone_atom(rj, "CA")
+            if ci is None or cj is None:
+                continue
+            key = tuple(sorted((id(ri), id(rj))))
+            if key in seen_pairs:
+                continue
+            seen_pairs.add(key)
+            ca_pairs.append((ci.coord, cj.coord))
+            no_atom_pairs.append((d_atom, a_atom))
+        return ca_pairs, no_atom_pairs, "Mills-Dean find_hbonds"
+    except Exception:
+        pass
 
     n_arr = np.asarray(n_pts, dtype=np.float64)
     o_arr = np.asarray(o_pts, dtype=np.float64)
     tree_o = cKDTree(o_arr)
     neighbors = tree_o.query_ball_point(n_arr, r=3.55)
 
-    seen_pairs = set()
-    ca_pairs = []
-
     for i, j_list in enumerate(neighbors):
         ri = n_res[i]
         ci = _backbone_atom(ri, "CA")
         for j in j_list:
             rj = o_res[j]
-            if ri is rj:
+            if not _pair_allowed(ri, rj):
                 continue
-            if ri.chain_id == rj.chain_id and abs(int(ri.number) - int(rj.number)) < 3:
-                continue
-
-            if hbond_mode == "alpha_beta":
-                if not ((ri.is_helix or ri.is_strand) and (rj.is_helix or rj.is_strand)):
-                    continue
-            elif hbond_mode == "beta_only":
-                if not (ri.is_strand and rj.is_strand):
-                    continue
-
             d_no = float(np.linalg.norm(n_arr[i] - o_arr[j]))
             if not (2.4 <= d_no <= 3.55):
                 continue
-
             cj = _backbone_atom(rj, "CA")
             if cj is None:
                 continue
@@ -97,8 +157,9 @@ def _detect_hbond_pairs(struct_obj, hbond_mode="alpha_beta"):
                 continue
             seen_pairs.add(key)
             ca_pairs.append((ci.coord, cj.coord))
+            no_atom_pairs.append((n_atoms_list[i], o_atoms_list[j]))
 
-    return ca_pairs
+    return ca_pairs, no_atom_pairs, "distance-fallback"
 
 
 def _detect_disulfide_pairs(struct_obj):
@@ -252,6 +313,7 @@ def build_printable_cartoon(
     target_longest_edge_mm=120.0,
     trim_low_plddt=False,
     plddt_cutoff=50.0,
+    show_hbond_verify=False,
 ):
     """Apply print-thickened cartoon style and add watertight H-bond, Disulfide, and Auto-Strut meshes."""
     mid = struct_obj.id_string
@@ -263,7 +325,17 @@ def build_printable_cartoon(
 
     run(session, f"delete #{mid} & solvent", log=False)
     if not keep_ligands:
-        run(session, f"delete #{mid} & ligand", log=False)
+        # Delete all non-polymer species (ligands, metal ions, buffers, waters) cleanly via Python Atoms API
+        from chimerax.atomic import Atoms
+        non_poly_atoms = [a for a in struct_obj.atoms if a.residue is None or a.residue.polymer_type == 0]
+        if non_poly_atoms:
+            Atoms(non_poly_atoms).delete()
+        for child in list(struct_obj.child_models()):
+            if "surface" not in (child.name or "").lower() and not (child.name or "").startswith("Print_"):
+                try:
+                    run(session, f"hide #{child.id_string} models", log=False)
+                except Exception:
+                    pass
 
     # Close any prior molecular surfaces so cartoon isn't buried inside
     run(session, f"surface close #{mid}", log=False)
@@ -288,7 +360,7 @@ def build_printable_cartoon(
     strut_rad_a = max(0.32, 0.5 * float(strut_mm) * a_per_mm)
 
     # 1. Hydrogen bond struts
-    hb_pairs = _detect_hbond_pairs(struct_obj, hbond_mode=hbond_mode)
+    hb_pairs, no_atom_pairs, hb_engine = _detect_hbond_pairs(session, struct_obj, hbond_mode=hbond_mode)
     hb_chunks = []
     hb_rgba = hex_to_rgba(hbond_color)
     for p1, p2 in hb_pairs:
@@ -297,6 +369,25 @@ def build_printable_cartoon(
             hb_chunks.append((*cyl, hb_rgba))
     if hb_chunks:
         attach_colored_surface(session, "Print_HBonds", hb_chunks, parent_model=struct_obj)
+
+    if show_hbond_verify and no_atom_pairs:
+        pbg = struct_obj.pseudobond_group("Print_HBondVerify", create_type=1)
+        pbg.color = np.array([0, 229, 255, 255], dtype=np.uint8)
+        pbg.dashes = 6
+        pbg.radius = 0.12
+        for d_atom, a_atom in no_atom_pairs:
+            pbg.new_pseudobond(d_atom, a_atom)
+
+    if no_atom_pairs:
+        sample_lbls = [
+            f"{da.residue.chain_id}:{da.residue.number}({da.name})-"
+            f"{aa.residue.chain_id}:{aa.residue.number}({aa.name})[{float(np.linalg.norm(da.coord - aa.coord)):.2f}A]"
+            for da, aa in no_atom_pairs[:5]
+        ]
+        session.logger.info(
+            f"[PDBPrint] H-Bonds ({hb_engine}, mode={hbond_mode}): {len(hb_pairs)} strut(s) | "
+            f"samples: {', '.join(sample_lbls)}"
+        )
 
     # 2. Disulfide bonds
     ss_pairs = _detect_disulfide_pairs(struct_obj) if enable_disulfide else []
@@ -329,6 +420,7 @@ def build_printable_cartoon(
 
     return {
         "n_hbonds": len(hb_pairs),
+        "hb_engine": hb_engine,
         "n_disulfides": len(ss_pairs),
         "n_autostruts": len(auto_pairs),
         "n_trimmed": trim_info.get("trimmed", 0),

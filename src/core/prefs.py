@@ -89,6 +89,7 @@ DEFAULT_UI_PREFS = {
     "disulfide_color": "#FACC15",
     "enable_autostruts": True,
     "keep_ligands": True,
+    "cartoon_verify_hbonds": False,
     "trim_low_plddt": False,
     "plddt_cutoff": 50.0,
     "mol_style": "ball_stick",

@@ -475,7 +475,7 @@ class PDBPrintTool(ToolInstance):
         self.spin_hbond_mm.setRange(0.8, 3.5)
         self.spin_hbond_mm.setSingleStep(0.2)
         self.btn_hb_color = QtWidgets.QPushButton()
-        self.btn_hb_color.setFixedWidth(74)
+        self.btn_hb_color.setMinimumWidth(92)
         self.btn_hb_color.clicked.connect(
             lambda: self._pick_inline_color("hbond", self.btn_hb_color)
         )
@@ -489,20 +489,24 @@ class PDBPrintTool(ToolInstance):
         ss_row = QtWidgets.QHBoxLayout()
         self.chk_disulfide = QtWidgets.QCheckBox()
         self.btn_ss_color = QtWidgets.QPushButton()
-        self.btn_ss_color.setFixedWidth(74)
+        self.btn_ss_color.setMinimumWidth(92)
         self.btn_ss_color.clicked.connect(
             lambda: self._pick_inline_color("disulfide", self.btn_ss_color)
         )
-        self.chk_autostruts = QtWidgets.QCheckBox()
-        ss_row.addWidget(self.chk_disulfide)
+        ss_row.addWidget(self.chk_disulfide, 1)
         ss_row.addWidget(self.btn_ss_color)
-        ss_row.addSpacing(8)
-        ss_row.addWidget(self.chk_autostruts, 1)
         cart_v.addLayout(ss_row)
 
+        auto_row = QtWidgets.QHBoxLayout()
+        self.chk_autostruts = QtWidgets.QCheckBox()
+        self.chk_verify_hbonds = QtWidgets.QCheckBox()
+        auto_row.addWidget(self.chk_autostruts, 1)
+        auto_row.addWidget(self.chk_verify_hbonds, 1)
+        cart_v.addLayout(auto_row)
+
         lig_row = QtWidgets.QHBoxLayout()
-        self.chk_keep_ligands = QtWidgets.QCheckBox()
-        lig_row.addWidget(self.chk_keep_ligands)
+        self.chk_clean_cartoon_lig = QtWidgets.QCheckBox()
+        lig_row.addWidget(self.chk_clean_cartoon_lig)
         cart_v.addLayout(lig_row)
 
         plddt_row = QtWidgets.QHBoxLayout()
@@ -517,10 +521,16 @@ class PDBPrintTool(ToolInstance):
         plddt_row.addWidget(self.spin_plddt_cutoff)
         cart_v.addLayout(plddt_row)
 
+        c_btn_row = QtWidgets.QHBoxLayout()
         self.btn_build_cartoon = QtWidgets.QPushButton()
         self.btn_build_cartoon.setMinimumHeight(34)
         self.btn_build_cartoon.clicked.connect(self._build_cartoon)
-        cart_v.addWidget(self.btn_build_cartoon)
+        self.btn_clear_cartoon_struts = QtWidgets.QPushButton()
+        self.btn_clear_cartoon_struts.setMinimumHeight(34)
+        self.btn_clear_cartoon_struts.clicked.connect(self._clear_cartoon_struts)
+        c_btn_row.addWidget(self.btn_build_cartoon, 2)
+        c_btn_row.addWidget(self.btn_clear_cartoon_struts, 1)
+        cart_v.addLayout(c_btn_row)
         self.tab_builder.addTab(tab_cart, "")
 
         # --- Tab 2: Small-Molecule Ball-and-Stick / Multi-Bonds / Pi-Rings ---
@@ -903,10 +913,12 @@ class PDBPrintTool(ToolInstance):
         self.chk_disulfide.setText(self._tr("chk_disulfide"))
         self.btn_ss_color.setText(self._tr("btn_ss_color"))
         self.chk_autostruts.setText(self._tr("chk_autostruts"))
-        self.chk_keep_ligands.setText(self._tr("chk_keep_ligands"))
+        self.chk_verify_hbonds.setText(self._tr("chk_verify_hbonds"))
+        self.chk_clean_cartoon_lig.setText(self._tr("chk_clean_cartoon_lig"))
         self.chk_trim_plddt.setText(self._tr("chk_trim_plddt"))
         self.lbl_plddt_cutoff.setText(self._tr("lbl_plddt_cutoff"))
         self.btn_build_cartoon.setText(self._tr("btn_build_cartoon"))
+        self.btn_clear_cartoon_struts.setText(self._tr("btn_clear_cartoon_struts"))
 
         self.lbl_mol_style.setText(self._tr("lbl_mol_style"))
         self.combo_mol_style.blockSignals(True)
@@ -1115,7 +1127,8 @@ class PDBPrintTool(ToolInstance):
             self.chk_disulfide.setChecked(bool(p.get("enable_disulfide", True)))
             self._inline_colors["disulfide"] = str(p.get("disulfide_color", "#FACC15"))
             self.chk_autostruts.setChecked(bool(p.get("enable_autostruts", True)))
-            self.chk_keep_ligands.setChecked(bool(p.get("keep_ligands", True)))
+            self.chk_verify_hbonds.setChecked(bool(p.get("cartoon_verify_hbonds", False)))
+            self.chk_clean_cartoon_lig.setChecked(not bool(p.get("keep_ligands", True)))
             self.chk_trim_plddt.setChecked(bool(p.get("trim_low_plddt", False)))
             self.spin_plddt_cutoff.setValue(float(p.get("plddt_cutoff", 50.0)))
 
@@ -1204,7 +1217,8 @@ class PDBPrintTool(ToolInstance):
             "enable_disulfide": bool(self.chk_disulfide.isChecked()),
             "disulfide_color": self._inline_colors["disulfide"],
             "enable_autostruts": bool(self.chk_autostruts.isChecked()),
-            "keep_ligands": bool(self.chk_keep_ligands.isChecked()),
+            "cartoon_verify_hbonds": bool(self.chk_verify_hbonds.isChecked()),
+            "keep_ligands": not bool(self.chk_clean_cartoon_lig.isChecked()),
             "trim_low_plddt": bool(self.chk_trim_plddt.isChecked()),
             "plddt_cutoff": round(float(self.spin_plddt_cutoff.value()), 1),
             "mol_style": self.combo_mol_style.currentData() or "ball_stick",
@@ -1263,7 +1277,7 @@ class PDBPrintTool(ToolInstance):
         self.tab_builder.currentChanged.connect(self._persist_current_state)
         for chk in (
             self.chk_clean_lig, self.chk_auto_reproject, self.chk_disulfide,
-            self.chk_autostruts, self.chk_keep_ligands, self.chk_trim_plddt, self.chk_keep_h,
+            self.chk_autostruts, self.chk_verify_hbonds, self.chk_clean_cartoon_lig, self.chk_trim_plddt, self.chk_keep_h,
             self.chk_multi_bonds, self.chk_cpk_colors,
             self.chk_magnet_enable, self.chk_split_enable,
             self.radio_longest_edge, self.radio_scale, self.chk_smooth,
@@ -1619,10 +1633,11 @@ class PDBPrintTool(ToolInstance):
                 enable_disulfide=bool(self.chk_disulfide.isChecked()),
                 disulfide_color=self._inline_colors["disulfide"],
                 enable_autostruts=bool(self.chk_autostruts.isChecked()),
-                keep_ligands=bool(self.chk_keep_ligands.isChecked()),
+                keep_ligands=not bool(self.chk_clean_cartoon_lig.isChecked()),
                 target_longest_edge_mm=longest,
                 trim_low_plddt=bool(self.chk_trim_plddt.isChecked()),
                 plddt_cutoff=float(self.spin_plddt_cutoff.value()),
+                show_hbond_verify=bool(self.chk_verify_hbonds.isChecked()),
             )
             self.lbl_status.setText(
                 self._tr(
@@ -1639,6 +1654,13 @@ class PDBPrintTool(ToolInstance):
             return False
         finally:
             self._set_busy(False)
+
+    def _clear_cartoon_struts(self):
+        n_closed = clear_print_helper_models(self.session, prefixes=("Print_",))
+        if n_closed:
+            self.lbl_status.setText(self._tr("status_struts_cleared", n=n_closed))
+        else:
+            self.lbl_status.setText(self._tr("status_struts_none"))
 
     def _build_molecule(self):
         structs = all_atomic_structures(self.session)
@@ -1761,6 +1783,7 @@ class PDBPrintTool(ToolInstance):
             self.btn_fuse,
             self.btn_proj_only,
             self.btn_build_cartoon,
+            self.btn_clear_cartoon_struts,
             self.btn_build_mol,
             self.btn_preview_cost,
             self.btn_export_3mf,

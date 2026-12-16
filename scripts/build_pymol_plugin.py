@@ -8,7 +8,7 @@ ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PYMOL_PLUGIN_DIR = os.path.join(ROOT_DIR, "pymol_plugin", "pdbprint_pymol")
 CORE_DIR = os.path.join(ROOT_DIR, "src", "core")
 DIST_DIR = os.path.join(ROOT_DIR, "dist")
-VERSION = "0.5.0"
+VERSION = "0.5.1"
 
 
 def _add_tree_to_zip(zf, src_dir, arc_prefix):
