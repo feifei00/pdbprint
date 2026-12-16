@@ -1580,8 +1580,13 @@ class PDBPrintTool(ToolInstance):
         QtWidgets.QApplication.processEvents()
 
     def _open_pdbprint_cloud(self):
+        from importlib import metadata as importlib_metadata
+        try:
+            ver = importlib_metadata.version("ChimeraX-PDBPrint")
+        except Exception:
+            ver = "0.4.1"
         slicer = self.combo_slicer.currentData() or "bambu"
-        url = f"https://pdbprint.com/?source=chimerax&version=0.4.0&slicer={slicer}"
+        url = f"https://pdbprint.com/?source=chimerax&version={ver}&slicer={slicer}"
         QtGui.QDesktopServices.openUrl(QtCore.QUrl(url))
         self.lbl_status.setText(self._tr("status_cloud_opened"))
 

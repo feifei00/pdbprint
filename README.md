@@ -1,9 +1,42 @@
-# ChimeraX-PDBPrint (v0.4.0)
+# ChimeraX-PDBPrint
 
-Multi-color protein & molecular 3D printing studio for UCSF ChimeraX — `https://pdbprint.com`.
+Multi-color protein and molecular 3D printing studio for **UCSF ChimeraX** — designed for multi-material printers such as Bambu Lab (`H3C 8+1`, `P3C 6+1`, X1C/P1S/A1 AMS), OrcaSlicer, and PrusaSlicer MMU.
 
-Features:
-- Sequence-clustered & spatial-adjacency multi-color chain assignment (`H3C 8+1` / `P3C 6+1`)
-- Single closed-mesh `paint_color` / `slic3rpe:mmu_segmentation` native 3MF export (zero `Save3MF` dependency)
-- Printable cartoon struts, AlphaFold low-pLDDT trimming, Kekule / delocalized aromatic rings, and snap-fit magnet cavities
-- Interior negative-volume cavity removal, 0.45 mm proximity DFM analysis, and automatic optimal print orientation
+- **Website**: https://pdbprint.com
+- **Author / Contact**: Yunjie Shi (`shiyunjie@gmail.com`)
+- **License**: MIT ([LICENSE](LICENSE))
+
+---
+
+## Key Features
+
+- **Sequence-Clustered & Spatial-Adjacency Coloring**:
+  - Automatically groups homologous polymer chains and assigns filament colors so spatially adjacent subunits never clash while identical chains reuse filament slots (`H3C 8+1`, `P3C 6+1`, Okabe-Ito, David Goodsell, and custom JSON palettes).
+  - Supports secondary-structure coloring and AlphaFold pLDDT 4-band confidence coloring plus per-group / per-chain manual overrides.
+- **Single-Mesh Multi-Color Native 3MF Engine**:
+  - Exports closed watertight meshes with per-triangle `paint_color` (Bambu Studio / OrcaSlicer) and `slic3rpe:mmu_segmentation` (PrusaSlicer MMU) attributes—**no open sub-object splitting** and **zero dependency** on external 3MF plugins.
+  - Built-in CIELAB color quantization and palette snapping (auto-clamps to ≤15 AMS filament slots).
+- **Printable Molecular & Cartoon Geometry**:
+  - **Fused Surface**: Solvent-excluded enclosed molecular surface + `color zone` color projection.
+  - **Cartoon + Struts**: Thickened ribbons with real backbone H-bond struts, solid CYS disulfide bridges, MST auto-struts for floating ligands/chains, and safe AlphaFold low-pLDDT disordered-tail trimming (auto-protects X-ray crystal B-factors).
+  - **Small Molecule**: Ball-and-stick / Stick / VDW with independent hydrogen scaling, double/triple bonds, and switchable Kekulé vs. delocalized π-ring aromatics + CPK coloring.
+- **Assembly & DFM Tools**:
+  - Interface blind magnet holes and plane half-split clipping (`manifold3d` CSG Boolean when available, with automatic zero-dependency Bambu `negative_part` fallback).
+  - Automatic removal of enclosed negative-volume interior cavities to prevent trapped internal supports.
+  - 0.45 mm spatial-proximity printability & filament-cost DFM report (`printed_bodies`, manifoldness, bed fit).
+  - 26-direction automatic print orientation optimization (`min_toolchanges` or `min_support`).
+
+## Quick Start
+
+1. Open any atomic structure in ChimeraX (e.g., `open 6fs8`).
+2. Launch the tool via **`Tools → General → PDBPrint`**, or run command **`pdbprint`** (alias **`h3c_color`**).
+3. Select a filament palette and run Steps 1–4 sequentially—or click **One-Click Workflow (Color → Fuse → Export)**.
+
+## Optional Dependency (`manifold3d`)
+
+`ChimeraX-PDBPrint` works out of the box with zero external binary dependencies.  
+If you use interface magnet holes and want direct CSG Boolean subtraction inside the exported mesh instead of Bambu Studio `negative_part` cavities, you may optionally install `manifold3d` inside ChimeraX's Python (`chimeraX -m pip install manifold3d`).
+
+## Privacy & Local Processing
+
+All geometry extraction, mesh cleaning, color quantization, orientation optimization, and `.3mf` archive creation run **100% locally and offline** on your computer. `ChimeraX-PDBPrint` never collects telemetry and never uploads atomic coordinates or user files automatically. The **"Upload & Instant Quote at pdbprint.com"** button simply opens `https://pdbprint.com` in your system web browser when explicitly clicked.

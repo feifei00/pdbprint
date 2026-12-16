@@ -4,11 +4,37 @@ build-backend = "chimerax.bundle_builder.cx_pep517"
 
 [project]
 name = "ChimeraX-PDBPrint"
-version = "0.4.0"
-description = "PDBPrint Studio: multi-color protein & molecular 3D printing with native 3MF export"
+version = "0.4.1"
+description = "PDBPrint Studio: multi-color protein & molecular 3D printing with native paint_color 3MF export"
 readme = { file = "README.md", content-type = "text/markdown" }
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [
+    { name = "Yunjie Shi", email = "shiyunjie@gmail.com" },
+]
+maintainers = [
+    { name = "Yunjie Shi", email = "shiyunjie@gmail.com" },
+]
+keywords = [
+    "3D printing",
+    "3MF",
+    "Bambu Studio",
+    "OrcaSlicer",
+    "PrusaSlicer",
+    "protein",
+    "multi-color",
+    "molecule",
+]
 dynamic = ["classifiers", "requires-python"]
-dependencies = ["ChimeraX-Core~=1.10", "manifold3d"]
+dependencies = ["ChimeraX-Core>=1.8"]
+
+[project.optional-dependencies]
+boolean = ["manifold3d"]
+
+[project.urls]
+Homepage = "https://pdbprint.com"
+Documentation = "https://pdbprint.com"
+"Bug Tracker" = "https://pdbprint.com"
 
 [chimerax]
 min-session-version = 1
@@ -17,8 +43,9 @@ categories = ["General"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Science/Research",
-    "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Bio-Informatics",
+    "Topic :: Scientific/Engineering :: Chemistry",
 ]
 
 [chimerax.tool."PDBPrint"]
