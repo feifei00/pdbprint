@@ -4,7 +4,7 @@ build-backend = "chimerax.bundle_builder.cx_pep517"
 
 [project]
 name = "ChimeraX-PDBPrint"
-version = "0.4.1"
+version = "0.4.2"
 description = "PDBPrint Studio: multi-color protein & molecular 3D printing with native paint_color 3MF export"
 readme = { file = "README.md", content-type = "text/markdown" }
 license = "MIT"
@@ -34,7 +34,8 @@ boolean = ["manifold3d"]
 [project.urls]
 Homepage = "https://pdbprint.com"
 Documentation = "https://pdbprint.com"
-"Bug Tracker" = "https://pdbprint.com"
+Repository = "https://github.com/feifei00/chimerax-pdbprint"
+"Bug Tracker" = "https://github.com/feifei00/chimerax-pdbprint/issues"
 
 [chimerax]
 min-session-version = 1

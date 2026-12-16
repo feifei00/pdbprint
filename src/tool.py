@@ -3,6 +3,7 @@
 import json
 import os
 import random
+import threading
 import time
 from collections import defaultdict
 
@@ -49,6 +50,143 @@ from .prefs import (
     save_ui_prefs,
 )
 
+_Signal = getattr(QtCore, "Signal", None) or QtCore.pyqtSignal
+
+
+class _ExportWorker(QtCore.QThread):
+    """Background worker executing pure NumPy/SciPy mesh processing & 3MF writing off the Qt GUI thread."""
+
+    progress = _Signal(int, str)
+    finished_ok = _Signal(dict)
+    cancelled = _Signal()
+    failed = _Signal(str)
+
+    def __init__(self, mode, parts, cfg, lang="zh", parent=None):
+        super().__init__(parent)
+        self.mode = mode
+        self.parts = parts
+        self.cfg = cfg
+        self.lang = lang
+        self.cancel_event = threading.Event()
+
+    def cancel(self):
+        self.cancel_event.set()
+
+    def _check_cancel(self):
+        if self.cancel_event.is_set():
+            raise InterruptedError("Operation cancelled")
+
+    def run(self):
+        try:
+            cfg = self.cfg
+            parts = self.parts
+            self._check_cancel()
+
+            self.progress.emit(20, "stage_clean")
+            parts = process_parts(
+                parts,
+                smooth=cfg["smooth"],
+                max_flat_mm=cfg["max_flat_mm"],
+                remove_cavities=cfg["remove_cavities"],
+            )
+            self._check_cancel()
+
+            if cfg["carry_colors"] and (cfg["target_pal"] or cfg["max_c"]):
+                self.progress.emit(36, "stage_color")
+                parts, _ = apply_color_quantization(
+                    parts,
+                    max_colors=cfg["max_c"],
+                    target_palette_hex=cfg["target_pal"],
+                )
+            self._check_cancel()
+
+            self.progress.emit(48, "stage_orient")
+            neg_map = {}
+            mag_stats = None
+            if cfg["want_split"] or cfg["want_mag"]:
+                spec = cfg["magnet_spec"]
+                sites = []
+                if cfg["want_split"]:
+                    parts, sites = split_parts_with_plane(
+                        parts,
+                        axis=cfg["split_axis"],
+                        offset_mm=cfg["split_offset_mm"],
+                        spec=spec,
+                    )
+                elif cfg["want_mag"]:
+                    sites = find_interface_magnet_sites(parts, spec)
+
+                self._check_cancel()
+                if sites and (cfg["want_mag"] or cfg["want_split"]):
+                    parts, neg_map, mag_stats = apply_magnet_holes(
+                        parts,
+                        sites,
+                        spec,
+                        engine=cfg["magnet_engine"],
+                    )
+
+            self._check_cancel()
+            if cfg["orient_mode"] != "off":
+                parts, R, orient_stats = optimize_parts_orientation(
+                    parts, mode=cfg["orient_mode"], layer_height_mm=0.20
+                )
+                shift = orient_stats.get("shift")
+                if neg_map and shift is not None:
+                    shift_arr = np.asarray(shift, dtype=np.float64)
+                    rot_neg_map = {}
+                    for pidx, cavs in neg_map.items():
+                        rot_cavs = []
+                        for cav in cavs:
+                            rv = (cav.vertices.astype(np.float64) @ R.T - shift_arr).astype(np.float32)
+                            rot_cavs.append(PartMesh(
+                                name=cav.name,
+                                vertices=rv,
+                                triangles=cav.triangles.copy(),
+                                tri_rgb=cav.tri_rgb.copy(),
+                            ))
+                        rot_neg_map[pidx] = rot_cavs
+                    neg_map = rot_neg_map
+
+            self._check_cancel()
+            p_rep = None
+            c_rep = None
+            if self.mode == "preview" or cfg["print_check"]:
+                self.progress.emit(64, "stage_dfm")
+                p_rep = analyze_printability(parts, lang=self.lang)
+                if self.mode == "preview":
+                    c_rep = analyze_color_cost(parts, layer_height_mm=0.20, lang=self.lang)
+
+            self._check_cancel()
+            if self.mode == "preview":
+                self.progress.emit(100, "stage_dfm")
+                self.finished_ok.emit({"mode": "preview", "p_rep": p_rep, "c_rep": c_rep, "mag_stats": mag_stats})
+                return
+
+            self.progress.emit(72, "stage_write")
+            last_pct = [72]
+
+            def _on_write_progress(frac):
+                pct = min(99, 72 + int(27 * frac))
+                if pct > last_pct[0]:
+                    last_pct[0] = pct
+                    self.progress.emit(pct, "stage_write")
+
+            res = export_parts_to_3mf(
+                parts,
+                cfg["save_path"],
+                slicer=cfg["slicer"],
+                carry_colors=cfg["carry_colors"],
+                negative_parts_map=neg_map,
+                progress_cb=_on_write_progress,
+                cancel_event=self.cancel_event,
+            )
+            self.progress.emit(100, "stage_write")
+            self.finished_ok.emit({"mode": "export", "res": res, "p_rep": p_rep, "mag_stats": mag_stats})
+        except InterruptedError:
+            self.cancelled.emit()
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
 
 class PDBPrintTool(ToolInstance):
     SESSION_ENDURING = False
@@ -73,9 +211,14 @@ class PDBPrintTool(ToolInstance):
             "pi": "#E8C56E",
         }
         self._loading_prefs = True
+        self._worker = None
+        self._task_t0 = 0.0
 
         self.tool_window = MainToolWindow(self)
         self._build_ui(self.tool_window.ui_area)
+        self._elapsed_timer = QtCore.QTimer(self.tool_window.ui_area)
+        self._elapsed_timer.setInterval(200)
+        self._elapsed_timer.timeout.connect(self._tick_elapsed)
         self._apply_language(self.lang, save_pref=False)
         self._refresh_combo(select_name=self.prefs.get("palette_name"))
         self._restore_state_from_prefs()
@@ -84,6 +227,13 @@ class PDBPrintTool(ToolInstance):
         self.tool_window.manage(None)
 
     def delete(self):
+        if self._worker is not None and self._worker.isRunning():
+            self._worker.cancel()
+            self._worker.wait(3000)
+        try:
+            self._elapsed_timer.stop()
+        except Exception:
+            pass
         try:
             self._persist_current_state()
         except Exception:
@@ -643,6 +793,23 @@ class PDBPrintTool(ToolInstance):
         exp_v.addWidget(self.btn_order_pdbprint)
         right_col.addWidget(self.box_export, 1)
 
+        prog_row = QtWidgets.QHBoxLayout()
+        self.progress_bar = QtWidgets.QProgressBar()
+        self.progress_bar.setFixedHeight(16)
+        self.progress_bar.setTextVisible(True)
+        self.progress_bar.hide()
+        self.lbl_elapsed = QtWidgets.QLabel()
+        self.lbl_elapsed.setStyleSheet("color:#64748B; font-size:11px;")
+        self.lbl_elapsed.hide()
+        self.btn_cancel_task = QtWidgets.QPushButton()
+        self.btn_cancel_task.setFixedHeight(22)
+        self.btn_cancel_task.clicked.connect(self._cancel_active_worker)
+        self.btn_cancel_task.hide()
+        prog_row.addWidget(self.progress_bar, 1)
+        prog_row.addWidget(self.lbl_elapsed)
+        prog_row.addWidget(self.btn_cancel_task)
+        root_layout.addLayout(prog_row)
+
         self.lbl_status = QtWidgets.QLabel()
         self.lbl_status.setWordWrap(True)
         root_layout.addWidget(self.lbl_status)
@@ -813,6 +980,7 @@ class PDBPrintTool(ToolInstance):
         self.btn_export_3mf.setText(self._tr("btn_export_3mf"))
         self.btn_one_click_all.setText(self._tr("btn_one_click"))
         self.btn_order_pdbprint.setText(self._tr("btn_order_pdbprint"))
+        self.btn_cancel_task.setText(self._tr("btn_cancel"))
 
         if self.current_colors:
             self._rebuild_swatches()
@@ -1396,9 +1564,7 @@ class PDBPrintTool(ToolInstance):
         grid = round(self.spin_grid.value(), 2)
         zone_dist = round(self.spin_zone.value(), 1)
 
-        self.lbl_status.setText(self._tr("status_fuse_busy"))
-        QtWidgets.QApplication.processEvents()
-
+        self._set_busy(True, cancellable=False, indeterminate=True, status_key="status_fuse_busy")
         try:
             clear_print_helper_models(self.session, prefixes=("Print_",))
             if self.chk_clean_lig.isChecked():
@@ -1429,6 +1595,8 @@ class PDBPrintTool(ToolInstance):
             self.lbl_status.setText(self._tr("status_fuse_err", err=e))
             QtWidgets.QMessageBox.critical(self.tool_window.ui_area, self._tr("err_fuse_title"), str(e))
             return False
+        finally:
+            self._set_busy(False)
 
     def _build_cartoon(self):
         structs = all_atomic_structures(self.session)
@@ -1436,8 +1604,7 @@ class PDBPrintTool(ToolInstance):
             QtWidgets.QMessageBox.warning(self.tool_window.ui_area, self._tr("warn_title"), self._tr("warn_no_struct"))
             return False
 
-        self.lbl_status.setText(self._tr("status_cartoon_busy"))
-        QtWidgets.QApplication.processEvents()
+        self._set_busy(True, cancellable=False, indeterminate=True, status_key="status_cartoon_busy")
         try:
             longest = float(self.spin_size_mm.value()) if self.radio_longest_edge.isChecked() else 120.0
             res = build_printable_cartoon(
@@ -1470,6 +1637,8 @@ class PDBPrintTool(ToolInstance):
             self.lbl_status.setText(self._tr("status_fuse_err", err=e))
             QtWidgets.QMessageBox.critical(self.tool_window.ui_area, self._tr("err_fuse_title"), str(e))
             return False
+        finally:
+            self._set_busy(False)
 
     def _build_molecule(self):
         structs = all_atomic_structures(self.session)
@@ -1477,8 +1646,7 @@ class PDBPrintTool(ToolInstance):
             QtWidgets.QMessageBox.warning(self.tool_window.ui_area, self._tr("warn_title"), self._tr("warn_no_struct"))
             return False
 
-        self.lbl_status.setText(self._tr("status_mol_busy"))
-        QtWidgets.QApplication.processEvents()
+        self._set_busy(True, cancellable=False, indeterminate=True, status_key="status_mol_busy")
         try:
             res = build_printable_molecule(
                 self.session,
@@ -1509,6 +1677,8 @@ class PDBPrintTool(ToolInstance):
             self.lbl_status.setText(self._tr("status_fuse_err", err=e))
             QtWidgets.QMessageBox.critical(self.tool_window.ui_area, self._tr("err_fuse_title"), str(e))
             return False
+        finally:
+            self._set_busy(False)
 
     def _browse_export_dir(self):
         d = QtWidgets.QFileDialog.getExistingDirectory(
@@ -1578,6 +1748,170 @@ class PDBPrintTool(ToolInstance):
     def _set_stage(self, key):
         self.lbl_status.setText(self._tr(key))
         QtWidgets.QApplication.processEvents()
+
+    def _tick_elapsed(self):
+        if self._task_t0 > 0:
+            self.lbl_elapsed.setText(f"{time.perf_counter() - self._task_t0:.1f}s")
+
+    def _set_busy(self, busy, cancellable=False, indeterminate=False, status_key=None):
+        action_btns = (
+            self.btn_apply_color,
+            self.btn_shuffle,
+            self.btn_scan_groups,
+            self.btn_fuse,
+            self.btn_proj_only,
+            self.btn_build_cartoon,
+            self.btn_build_mol,
+            self.btn_preview_cost,
+            self.btn_export_3mf,
+            self.btn_one_click_all,
+        )
+        for btn in action_btns:
+            btn.setEnabled(not busy)
+
+        if busy:
+            if self._task_t0 <= 0:
+                self._task_t0 = time.perf_counter()
+            if indeterminate:
+                self.progress_bar.setRange(0, 0)
+            else:
+                self.progress_bar.setRange(0, 100)
+                self.progress_bar.setValue(5)
+            self.progress_bar.show()
+            self.lbl_elapsed.setText("0.0s")
+            self.lbl_elapsed.show()
+            self.btn_cancel_task.setVisible(bool(cancellable))
+            if not self._elapsed_timer.isActive():
+                self._elapsed_timer.start()
+            if status_key:
+                self.lbl_status.setText(self._tr(status_key))
+            self.tool_window.ui_area.repaint()
+            QtWidgets.QApplication.processEvents()
+        else:
+            self._elapsed_timer.stop()
+            self._task_t0 = 0.0
+            self.progress_bar.hide()
+            self.progress_bar.setRange(0, 100)
+            self.lbl_elapsed.hide()
+            self.btn_cancel_task.hide()
+
+    def _cancel_active_worker(self):
+        if self._worker is not None and self._worker.isRunning():
+            self._worker.cancel()
+            self.btn_cancel_task.setEnabled(False)
+
+    def _collect_worker_cfg(self, save_path=None):
+        carry = bool(self.chk_carry_colors.isChecked())
+        return {
+            "smooth": bool(self.chk_smooth.isChecked()),
+            "max_flat_mm": float(self.spin_smooth_mm.value()),
+            "remove_cavities": bool(self.chk_remove_cavities.isChecked()),
+            "carry_colors": carry,
+            "target_pal": list(self.current_colors) if (carry and self.chk_snap_palette.isChecked()) else None,
+            "max_c": int(self.spin_merge_count.value()) if (carry and self.chk_merge_colors.isChecked()) else None,
+            "want_split": bool(self.chk_split_enable.isChecked()),
+            "want_mag": bool(self.chk_magnet_enable.isChecked()),
+            "split_axis": self.combo_split_axis.currentData() or "x",
+            "split_offset_mm": float(self.spin_split_offset.value()),
+            "magnet_spec": self._magnet_spec(),
+            "magnet_engine": self.combo_mag_engine.currentData() or "auto",
+            "orient_mode": self.combo_auto_orient.currentData() or "off",
+            "print_check": bool(self.chk_print_check.isChecked()),
+            "slicer": self.combo_slicer.currentData() or "bambu",
+            "save_path": save_path,
+        }
+
+    def _extract_raw_parts_from_ui(self):
+        parts_mode = self.combo_parts.currentData() or "single"
+        want_split = bool(self.chk_split_enable.isChecked())
+        want_mag = bool(self.chk_magnet_enable.isChecked())
+        if want_mag and not want_split and parts_mode == "single":
+            parts_mode = "per_chain"
+        longest = float(self.spin_size_mm.value()) if self.radio_longest_edge.isChecked() else None
+        scale = float(self.spin_scale.value()) if self.radio_scale.isChecked() else None
+        carry = bool(self.chk_carry_colors.isChecked())
+        return extract_scene_parts(
+            self.session,
+            parts_mode=parts_mode,
+            longest_edge_mm=longest,
+            scale_mm_per_angstrom=scale,
+            carry_colors=carry,
+        )
+
+    def _on_worker_progress(self, pct, stage_key):
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(pct)
+        if stage_key:
+            self.lbl_status.setText(self._tr(stage_key))
+
+    def _on_worker_finished(self, payload):
+        elapsed = time.perf_counter() - self._task_t0 if self._task_t0 > 0 else 0.0
+        self._set_busy(False)
+        self._worker = None
+
+        p_rep = payload.get("p_rep")
+        c_rep = payload.get("c_rep")
+        mag_stats = payload.get("mag_stats")
+        if p_rep:
+            self.session.logger.info(p_rep["html"], is_html=True)
+        if c_rep:
+            self.session.logger.info(c_rep["html"], is_html=True)
+        if mag_stats and mag_stats.get("n_sites", 0) > 0:
+            self.session.logger.info(
+                f"<b>[Magnets]</b> sites={mag_stats['n_sites']} | "
+                f"manifold3d_holes={mag_stats['n_holes_manifold']} | "
+                f"negative_part_holes={mag_stats['n_holes_negpart']} ({mag_stats['engine_used']})",
+                is_html=True,
+            )
+
+        if payload.get("mode") == "preview":
+            self.lbl_status.setText(
+                self._tr(
+                    "status_preview_ok",
+                    n_tris=p_rep["triangles"],
+                    n_colors=c_rep["n_colors"],
+                    boundary=p_rep["boundary_edges"],
+                )
+            )
+            return
+
+        res = payload["res"]
+        norm_path = res["output_path"].replace("\\", "/")
+        self.lbl_status.setText(
+            self._tr(
+                "status_export_ok",
+                path=norm_path,
+                n_tris=res["n_tris"],
+                n_colors=res["n_colors"],
+                elapsed=elapsed,
+            )
+        )
+
+    def _on_worker_cancelled(self):
+        self._set_busy(False)
+        self.btn_cancel_task.setEnabled(True)
+        self._worker = None
+        self.lbl_status.setText(self._tr("status_cancelled"))
+
+    def _on_worker_failed(self, err):
+        self._set_busy(False)
+        self.btn_cancel_task.setEnabled(True)
+        self._worker = None
+        self.lbl_status.setText(self._tr("status_export_err", err=err))
+        QtWidgets.QMessageBox.critical(self.tool_window.ui_area, self._tr("err_export_title"), err)
+
+    def _launch_worker(self, mode, parts, cfg):
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(12)
+        self.btn_cancel_task.setEnabled(True)
+        self.btn_cancel_task.setVisible(True)
+        w = _ExportWorker(mode, parts, cfg, lang=self.lang, parent=self.tool_window.ui_area)
+        w.progress.connect(self._on_worker_progress)
+        w.finished_ok.connect(self._on_worker_finished)
+        w.cancelled.connect(self._on_worker_cancelled)
+        w.failed.connect(self._on_worker_failed)
+        self._worker = w
+        w.start()
 
     def _open_pdbprint_cloud(self):
         from importlib import metadata as importlib_metadata
@@ -1680,34 +2014,20 @@ class PDBPrintTool(ToolInstance):
         return parts
 
     def _preview_mesh_and_cost(self):
-        self.lbl_status.setText(self._tr("status_preview_busy"))
-        QtWidgets.QApplication.processEvents()
-        parts, neg_map, mag_stats = self._prepare_export_parts(with_magnets=True)
+        if self._worker is not None and self._worker.isRunning():
+            return
+        self._task_t0 = time.perf_counter()
+        self._set_busy(True, cancellable=False, indeterminate=True, status_key="stage_extract")
+        parts = self._extract_raw_parts_from_ui()
         if not parts:
+            self._set_busy(False)
             QtWidgets.QMessageBox.warning(self.tool_window.ui_area, self._tr("warn_title"), self._tr("warn_no_mesh"))
             return
-
-        p_rep = analyze_printability(parts, lang=self.lang)
-        c_rep = analyze_color_cost(parts, layer_height_mm=0.20, lang=self.lang)
-        self.session.logger.info(p_rep["html"], is_html=True)
-        self.session.logger.info(c_rep["html"], is_html=True)
-        if mag_stats and mag_stats.get("n_sites", 0) > 0:
-            self.session.logger.info(
-                f"<b>[Magnets]</b> sites={mag_stats['n_sites']} | "
-                f"manifold3d_holes={mag_stats['n_holes_manifold']} | "
-                f"negative_part_holes={mag_stats['n_holes_negpart']} ({mag_stats['engine_used']})",
-                is_html=True,
-            )
-        self.lbl_status.setText(
-            self._tr(
-                "status_preview_ok",
-                n_tris=p_rep["triangles"],
-                n_colors=c_rep["n_colors"],
-                boundary=p_rep["boundary_edges"],
-            )
-        )
+        self._launch_worker("preview", parts, self._collect_worker_cfg())
 
     def _export_3mf(self, auto_fuse=False):
+        if self._worker is not None and self._worker.isRunning():
+            return
         structs = all_atomic_structures(self.session)
         raw_name = (structs[0].name if structs else "protein") or "protein"
         safe_name = "".join(c if c.isalnum() or c in "-_" else "_" for c in raw_name.strip()) or "protein"
@@ -1723,8 +2043,10 @@ class PDBPrintTool(ToolInstance):
         if not save_path.lower().endswith(".3mf"):
             save_path += ".3mf"
 
+        self._task_t0 = time.perf_counter()
         if auto_fuse:
             if not structs:
+                self._task_t0 = 0.0
                 QtWidgets.QMessageBox.warning(self.tool_window.ui_area, self._tr("warn_title"), self._tr("warn_no_struct"))
                 return
             tab_idx = int(self.tab_builder.currentIndex())
@@ -1742,38 +2064,15 @@ class PDBPrintTool(ToolInstance):
                 if not self._fuse_and_project():
                     return
 
-        self.lbl_status.setText(self._tr("status_export_busy"))
-        QtWidgets.QApplication.processEvents()
-        t0 = time.perf_counter()
+        self._set_busy(True, cancellable=False, indeterminate=True, status_key="stage_extract")
         try:
-            parts, neg_map, mag_stats = self._prepare_export_parts(with_magnets=True, update_status=True)
+            parts = self._extract_raw_parts_from_ui()
             if not parts:
+                self._set_busy(False)
                 QtWidgets.QMessageBox.warning(self.tool_window.ui_area, self._tr("warn_title"), self._tr("warn_no_mesh"))
                 return
-
-            if self.chk_print_check.isChecked():
-                p_rep = analyze_printability(parts, lang=self.lang)
-                self.session.logger.info(p_rep["html"], is_html=True)
-
-            self._set_stage("stage_write")
-            res = export_parts_to_3mf(
-                parts,
-                save_path,
-                slicer=slicer,
-                carry_colors=bool(self.chk_carry_colors.isChecked()),
-                negative_parts_map=neg_map,
-            )
-            elapsed = time.perf_counter() - t0
-            norm_path = res["output_path"].replace("\\", "/")
-            self.lbl_status.setText(
-                self._tr(
-                    "status_export_ok",
-                    path=norm_path,
-                    n_tris=res["n_tris"],
-                    n_colors=res["n_colors"],
-                    elapsed=elapsed,
-                )
-            )
+            self._launch_worker("export", parts, self._collect_worker_cfg(save_path=save_path))
         except Exception as e:
+            self._set_busy(False)
             self.lbl_status.setText(self._tr("status_export_err", err=e))
             QtWidgets.QMessageBox.critical(self.tool_window.ui_area, self._tr("err_export_title"), str(e))

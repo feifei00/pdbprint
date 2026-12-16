@@ -36,25 +36,71 @@ def extruder_paint_code(slot_idx):
     return "4"
 
 
-def _mesh_xml_block(obj_id, obj_name, vertices, triangles, tri_color_indices, pid=1, paint_attr_name=None):
-    """Build one <object type='model'> block fast via string joins."""
-    v_lines = [f'<vertex x="{x:.4f}" y="{y:.4f}" z="{z:.4f}"/>' for x, y, z in vertices]
+def _mesh_xml_block(
+    obj_id,
+    obj_name,
+    vertices,
+    triangles,
+    tri_color_indices,
+    pid=1,
+    paint_attr_name=None,
+    progress_cb=None,
+    cancel_event=None,
+):
+    """Build one <object type='model'> block in chunks with optional progress & cancellation."""
+    chunk_sz = 50000
+    n_verts = len(vertices)
+    n_tris = len(triangles)
+    total = max(1, n_verts + n_tris)
+
+    v_lines = []
+    for start in range(0, n_verts, chunk_sz):
+        if cancel_event is not None and cancel_event.is_set():
+            raise InterruptedError("Export cancelled")
+        end = min(n_verts, start + chunk_sz)
+        v_lines.extend(f'<vertex x="{x:.4f}" y="{y:.4f}" z="{z:.4f}"/>' for x, y, z in vertices[start:end])
+        if progress_cb is not None:
+            progress_cb(end / total)
+
+    t_lines = []
+    tri_list = triangles.tolist()
     if tri_color_indices is not None and paint_attr_name:
         lut = [extruder_paint_code(i) for i in range(15)]
-        t_lines = [
-            f'<triangle v1="{a}" v2="{b}" v3="{c}" pid="{pid}" p1="{ci}" {paint_attr_name}="{lut[ci] if ci < 15 else "4"}"/>'
-            for (a, b, c), ci in zip(triangles.tolist(), tri_color_indices.tolist())
-        ]
+        ci_list = tri_color_indices.tolist()
+        for start in range(0, n_tris, chunk_sz):
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError("Export cancelled")
+            end = min(n_tris, start + chunk_sz)
+            t_lines.extend(
+                f'<triangle v1="{a}" v2="{b}" v3="{c}" pid="{pid}" p1="{ci}" {paint_attr_name}="{lut[ci] if ci < 15 else "4"}"/>'
+                for (a, b, c), ci in zip(tri_list[start:end], ci_list[start:end])
+            )
+            if progress_cb is not None:
+                progress_cb((n_verts + end) / total)
     elif tri_color_indices is not None:
-        t_lines = [
-            f'<triangle v1="{a}" v2="{b}" v3="{c}" pid="{pid}" p1="{ci}"/>'
-            for (a, b, c), ci in zip(triangles.tolist(), tri_color_indices.tolist())
-        ]
+        ci_list = tri_color_indices.tolist()
+        for start in range(0, n_tris, chunk_sz):
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError("Export cancelled")
+            end = min(n_tris, start + chunk_sz)
+            t_lines.extend(
+                f'<triangle v1="{a}" v2="{b}" v3="{c}" pid="{pid}" p1="{ci}"/>'
+                for (a, b, c), ci in zip(tri_list[start:end], ci_list[start:end])
+            )
+            if progress_cb is not None:
+                progress_cb((n_verts + end) / total)
     else:
-        t_lines = [
-            f'<triangle v1="{a}" v2="{b}" v3="{c}"/>'
-            for a, b, c in triangles.tolist()
-        ]
+        for start in range(0, n_tris, chunk_sz):
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError("Export cancelled")
+            end = min(n_tris, start + chunk_sz)
+            t_lines.extend(
+                f'<triangle v1="{a}" v2="{b}" v3="{c}"/>'
+                for a, b, c in tri_list[start:end]
+            )
+            if progress_cb is not None:
+                progress_cb((n_verts + end) / total)
+
     safe_name = escape(obj_name)
     return (
         f'    <object id="{obj_id}" name="{safe_name}" type="model">\n'
@@ -71,7 +117,15 @@ def _compact_submesh(vertices, triangles):
     return vertices[used_v], inv.reshape(-1, 3).astype(np.int32)
 
 
-def export_parts_to_3mf(parts, output_path, slicer="bambu", carry_colors=True, negative_parts_map=None):
+def export_parts_to_3mf(
+    parts,
+    output_path,
+    slicer="bambu",
+    carry_colors=True,
+    negative_parts_map=None,
+    progress_cb=None,
+    cancel_event=None,
+):
     """
     Write PartMesh list to a valid 3MF 1.2.3 archive.
 
@@ -86,8 +140,12 @@ def export_parts_to_3mf(parts, output_path, slicer="bambu", carry_colors=True, n
     """
     if not parts:
         raise ValueError("No parts to export")
+    if cancel_event is not None and cancel_event.is_set():
+        raise InterruptedError("Export cancelled")
 
     os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
+    if progress_cb is not None:
+        progress_cb(0.02)
 
     # Bambu/Orca/Prusa MMU paint encoding supports up to 15 filament slots cleanly
     if carry_colors and slicer in ("bambu", "prusa"):
@@ -135,7 +193,16 @@ def export_parts_to_3mf(parts, output_path, slicer="bambu", carry_colors=True, n
     next_id = 2
 
     neg_map = negative_parts_map or {}
+    total_work = max(1, sum(len(p.vertices) + len(p.triangles) for p in parts))
+    done_work = 0
     for part_idx, part in enumerate(parts):
+        if cancel_event is not None and cancel_event.is_set():
+            raise InterruptedError("Export cancelled")
+        part_work = len(part.vertices) + len(part.triangles)
+        part_cb = (
+            (lambda frac, dw=done_work, pw=part_work: progress_cb(0.04 + 0.84 * (dw + pw * frac) / total_work))
+            if progress_cb is not None else None
+        )
         p_packed = (
             (part.tri_rgb[:, 0].astype(np.uint32) << 16)
             | (part.tri_rgb[:, 1].astype(np.uint32) << 8)
@@ -150,7 +217,10 @@ def export_parts_to_3mf(parts, output_path, slicer="bambu", carry_colors=True, n
             next_id += 1
             paint_attr = "paint_color" if c_idx is not None else None
             model_chunks.append(
-                _mesh_xml_block(main_id, part.name, part.vertices, part.triangles, c_idx, pid=1, paint_attr_name=paint_attr)
+                _mesh_xml_block(
+                    main_id, part.name, part.vertices, part.triangles, c_idx,
+                    pid=1, paint_attr_name=paint_attr, progress_cb=part_cb, cancel_event=cancel_event,
+                )
             )
             bambu_parts_xml = [
                 f'    <part id="{main_id}" subtype="normal_part">\n'
@@ -201,7 +271,10 @@ def export_parts_to_3mf(parts, output_path, slicer="bambu", carry_colors=True, n
             next_id += 1
             paint_attr = "slic3rpe:mmu_segmentation" if (slicer == "prusa" and c_idx is not None) else None
             model_chunks.append(
-                _mesh_xml_block(oid, part.name, part.vertices, part.triangles, c_idx, pid=1, paint_attr_name=paint_attr)
+                _mesh_xml_block(
+                    oid, part.name, part.vertices, part.triangles, c_idx,
+                    pid=1, paint_attr_name=paint_attr, progress_cb=part_cb, cancel_event=cancel_event,
+                )
             )
             build_items.append(oid)
             if slicer == "prusa":
@@ -210,37 +283,57 @@ def export_parts_to_3mf(parts, output_path, slicer="bambu", carry_colors=True, n
                     f'    <metadata type="object" key="name" value="{escape(part.name)}"/>\n'
                     f'  </object>\n'
                 )
+        done_work += part_work
+
+    if cancel_event is not None and cancel_event.is_set():
+        raise InterruptedError("Export cancelled")
 
     model_chunks.append('  </resources>\n  <build>\n')
     for bid in build_items:
         model_chunks.append(f'    <item objectid="{bid}"/>\n')
     model_chunks.append('  </build>\n</model>\n')
 
-    with zipfile.ZipFile(output_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr("[Content_Types].xml", _CONTENT_TYPES_XML)
-        zf.writestr("_rels/.rels", _RELS_XML)
-        zf.writestr("3D/3dmodel.model", "".join(model_chunks))
+    if progress_cb is not None:
+        progress_cb(0.90)
 
-        if slicer == "bambu":
-            model_cfg = (
-                '<?xml version="1.0" encoding="UTF-8"?>\n<config>\n'
-                + "".join(bambu_obj_blocks)
-                + "</config>\n"
-            )
-            zf.writestr("Metadata/model_settings.config", model_cfg)
-            if carry_colors and palette_hex:
-                proj_cfg = {"filament_colour": palette_hex}
-                zf.writestr(
-                    "Metadata/project_settings.config",
-                    json.dumps(proj_cfg, ensure_ascii=False, indent=2),
+    try:
+        with zipfile.ZipFile(output_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("[Content_Types].xml", _CONTENT_TYPES_XML)
+            zf.writestr("_rels/.rels", _RELS_XML)
+            zf.writestr("3D/3dmodel.model", "".join(model_chunks))
+            if progress_cb is not None:
+                progress_cb(0.98)
+
+            if slicer == "bambu":
+                model_cfg = (
+                    '<?xml version="1.0" encoding="UTF-8"?>\n<config>\n'
+                    + "".join(bambu_obj_blocks)
+                    + "</config>\n"
                 )
-        elif slicer == "prusa" and prusa_obj_blocks:
-            prusa_cfg = (
-                '<?xml version="1.0" encoding="UTF-8"?>\n<config>\n'
-                + "".join(prusa_obj_blocks)
-                + "</config>\n"
-            )
-            zf.writestr("Metadata/Slic3r_PE_model.config", prusa_cfg)
+                zf.writestr("Metadata/model_settings.config", model_cfg)
+                if carry_colors and palette_hex:
+                    proj_cfg = {"filament_colour": palette_hex}
+                    zf.writestr(
+                        "Metadata/project_settings.config",
+                        json.dumps(proj_cfg, ensure_ascii=False, indent=2),
+                    )
+            elif slicer == "prusa" and prusa_obj_blocks:
+                prusa_cfg = (
+                    '<?xml version="1.0" encoding="UTF-8"?>\n<config>\n'
+                    + "".join(prusa_obj_blocks)
+                    + "</config>\n"
+                )
+                zf.writestr("Metadata/Slic3r_PE_model.config", prusa_cfg)
+    except InterruptedError:
+        if os.path.exists(output_path):
+            try:
+                os.remove(output_path)
+            except OSError:
+                pass
+        raise
+
+    if progress_cb is not None:
+        progress_cb(1.0)
 
     return {
         "output_path": output_path,
