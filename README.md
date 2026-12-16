@@ -1,6 +1,6 @@
-# ChimeraX-PDBPrint
+# PDBPrint — ChimeraX & PyMOL Multi-Color 3D Printing Suite
 
-Multi-color protein and molecular 3D printing studio for **UCSF ChimeraX** — designed for multi-material printers such as Bambu Lab (`H3C 8+1`, `P3C 6+1`, X1C/P1S/A1 AMS), OrcaSlicer, and PrusaSlicer MMU.
+Multi-color protein and molecular 3D printing studio for **UCSF ChimeraX** and **PyMOL** — designed for multi-material printers such as Bambu Lab, OrcaSlicer, and PrusaSlicer MMU, sharing a single pure-Python/NumPy geometry & native `paint_color` 3MF core (`src/core/`).
 
 - **Website**: https://pdbprint.com
 - **Author / Contact**: Yunjie Shi (`shiyunjie@gmail.com`)
@@ -26,11 +26,19 @@ Multi-color protein and molecular 3D printing studio for **UCSF ChimeraX** — d
   - 0.45 mm spatial-proximity printability & filament-cost DFM report (`printed_bodies`, manifoldness, bed fit).
   - 26-direction automatic print orientation optimization (`min_toolchanges` or `min_support`).
 
-## Quick Start
+## Quick Start (UCSF ChimeraX)
 
 1. Open any atomic structure in ChimeraX (e.g., `open 6fs8`).
 2. Launch the tool via **`Tools → General → PDBPrint`**, or run command **`pdbprint`** (alias **`h3c_color`**).
 3. Select a filament palette and run Steps 1–4 sequentially—or click **One-Click Workflow (Color → Fuse → Export)**.
+
+## Quick Start (PyMOL)
+
+1. Download **`PyMOL-PDBPrint-v0.5.0.zip`** (from [dist/](dist) or GitHub Releases).
+2. In PyMOL, open **`Plugin → Plugin Manager → Install New Plugin → Choose file...`** and select `PyMOL-PDBPrint-v0.5.0.zip` (zero external `pip` dependencies; pure NumPy, works even without SciPy).
+3. Launch the studio via **`Plugin → PDBPrint Studio (3D Print 3MF)...`**, or run PyMOL commands:
+   - **`pdbprint`** — opens the studio window (bilingual 中文 / EN, background worker + progress bar).
+   - **`pdbprint_export out.3mf, selection=all, mode=fused, size_mm=120, grid=0.65`** — one-line headless multi-color `.3mf` export (supports `mode=fused` pure-NumPy watertight Surface Nets or `mode=wrl` to capture Cartoon/Sticks/Spheres).
 
 ## Optional Dependency (`manifold3d`)
 

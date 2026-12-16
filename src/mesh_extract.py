@@ -1,17 +1,10 @@
 """Clean-room mesh extraction from ChimeraX session drawings."""
 
 from collections import defaultdict
-from dataclasses import dataclass
 
 import numpy as np
 
-
-@dataclass
-class PartMesh:
-    name: str
-    vertices: np.ndarray  # float64 (N, 3) in mm
-    triangles: np.ndarray  # int32 (M, 3)
-    tri_rgb: np.ndarray  # uint8 (M, 3)
+from .core.types import PartMesh
 
 
 def _triangle_rgb_from_drawing(drawing, tris, instance_rgba):
