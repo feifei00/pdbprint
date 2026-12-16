@@ -34,8 +34,8 @@ boolean = ["manifold3d"]
 [project.urls]
 Homepage = "https://pdbprint.com"
 Documentation = "https://pdbprint.com"
-Repository = "https://github.com/feifei00/chimerax-pdbprint"
-"Bug Tracker" = "https://github.com/feifei00/chimerax-pdbprint/issues"
+Repository = "https://github.com/feifei00/pdbprint"
+"Bug Tracker" = "https://github.com/feifei00/pdbprint/issues"
 
 [chimerax]
 min-session-version = 1
