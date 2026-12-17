@@ -241,6 +241,8 @@ I18N = {
         "status_upgrading_cx": "正在通过 ChimeraX Toolshed 安装最新版本...",
         "status_upgrade_cx_ok": "升级已完成，请重启 ChimeraX 使新版本生效。",
         "status_upgrade_pymol_opened": "已打开下载页，下载最新 ZIP 后在 PyMOL Plugin Manager 中安装并重启。",
+        "warn_invalid_sel": "当前目标对象或选择集 \"{sel}\" 已不存在或为空，请点击 ↻ 刷新对象列表后再试。",
+        "status_sel_autorefreshed": "原对象 \"{old}\" 已删除，已自动切换为 \"{new}\"。",
     },
     "en": {
         "win_title": "PDBPrint — Multi-Color Protein & Molecule 3D Print Studio",
@@ -482,5 +484,7 @@ I18N = {
         "status_upgrading_cx": "Installing latest version via ChimeraX Toolshed...",
         "status_upgrade_cx_ok": "Upgrade installed. Please restart ChimeraX to use the new version.",
         "status_upgrade_pymol_opened": "Opened release page. Install the new ZIP via PyMOL Plugin Manager and restart.",
+        "warn_invalid_sel": "Target object or selection \"{sel}\" no longer exists or is empty. Click ↻ to refresh.",
+        "status_sel_autorefreshed": "Previous object \"{old}\" was removed; auto-switched to \"{new}\".",
     },
 }

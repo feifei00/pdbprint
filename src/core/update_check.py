@@ -100,6 +100,7 @@ def fetch_latest_release(
         default_url = DEFAULT_TOOLSHED_URL if host_key == "chimerax" else DEFAULT_RELEASE_URL
         page_url = str(sec.get("url") or default_url).strip() or default_url
         download_url = str(sec.get("download_url") or page_url or DEFAULT_RELEASE_URL).strip()
+        fallback_url = str(sec.get("fallback_url") or DEFAULT_RELEASE_URL).strip()
 
         return {
             "has_update": is_newer_version(latest_ver, current_version),
@@ -107,6 +108,7 @@ def fetch_latest_release(
             "current_version": str(current_version),
             "url": page_url,
             "download_url": download_url,
+            "fallback_url": fallback_url,
             "notes_zh": str(data.get("notes_zh") or "").strip(),
             "notes_en": str(data.get("notes_en") or "").strip(),
         }

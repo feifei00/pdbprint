@@ -67,7 +67,7 @@ def _get_installed_cx_version():
     try:
         return importlib.metadata.version("ChimeraX-PDBPrint")
     except Exception:
-        return "0.6.5"
+        return "0.6.6"
 
 
 class _UpdateCheckWorker(QtCore.QThread):
@@ -384,11 +384,21 @@ class PDBPrintTool(ToolInstance):
         header_row = QtWidgets.QHBoxLayout()
         title_col = QtWidgets.QVBoxLayout()
         title_col.setSpacing(2)
+        title_top_row = QtWidgets.QHBoxLayout()
+        title_top_row.setSpacing(8)
         self.lbl_header_title = QtWidgets.QLabel()
         self.lbl_header_title.setStyleSheet("font-size:15px; font-weight:bold;")
+        self.lbl_version = QtWidgets.QLabel(f"v{self._app_version}")
+        self.lbl_version.setStyleSheet(
+            "font-size:11px; font-weight:bold; color:#334155; background:#E2E8F0; "
+            "padding:2px 7px; border-radius:9px;"
+        )
+        title_top_row.addWidget(self.lbl_header_title)
+        title_top_row.addWidget(self.lbl_version)
+        title_top_row.addStretch(1)
         self.lbl_header_sub = QtWidgets.QLabel()
         self.lbl_header_sub.setStyleSheet("font-size:11px; color:#64748B;")
-        title_col.addWidget(self.lbl_header_title)
+        title_col.addLayout(title_top_row)
         title_col.addWidget(self.lbl_header_sub)
         header_row.addLayout(title_col, 1)
 
@@ -1048,8 +1058,9 @@ class PDBPrintTool(ToolInstance):
             self.prefs["lang"] = self.lang
             save_ui_prefs(self.prefs)
 
-        self.tool_window.title = self._tr("win_title")
+        self.tool_window.title = f"{self._tr('win_title')} (v{self._app_version})"
         self.lbl_header_title.setText(self._tr("header_title"))
+        self.lbl_version.setText(f"v{self._app_version}")
         self.lbl_header_sub.setText(self._tr("header_sub"))
         self.lbl_lang.setText(self._tr("lang_label"))
         self.btn_check_update.setText(self._tr("btn_check_update"))
@@ -1579,20 +1590,39 @@ class PDBPrintTool(ToolInstance):
         info = self._pending_update_info or {}
         self.lbl_status.setText(self._tr("status_upgrading_cx"))
         dl_url = str(info.get("download_url") or "").strip()
-        try:
-            if dl_url.lower().endswith(".whl"):
-                run(self.session, f"toolshed install {dl_url} reinstall true")
-            else:
+        fb_url = str(info.get("fallback_url") or "").strip()
+        candidates = []
+        for u in (dl_url, fb_url):
+            if u and u.lower().endswith(".whl") and u not in candidates:
+                candidates.append(u)
+
+        installed = False
+        if candidates:
+            for cand in candidates:
+                try:
+                    run(self.session, f"toolshed install {cand} reinstall true")
+                    installed = True
+                    break
+                except Exception:
+                    continue
+        else:
+            try:
                 run(self.session, "toolshed install ChimeraX-PDBPrint")
+                installed = True
+            except Exception:
+                installed = False
+
+        if installed:
             self.lbl_status.setText(self._tr("status_upgrade_cx_ok"))
             QtWidgets.QMessageBox.information(
                 self.tool_window.ui_area,
                 self._tr("btn_upgrade_now"),
                 self._tr("status_upgrade_cx_ok"),
             )
-        except Exception:
-            target = info.get("url") or dl_url or "https://cxtoolshed.rbvi.ucsf.edu/apps/chimeraxpdbprint"
-            QtGui.QDesktopServices.openUrl(QtCore.QUrl(str(target)))
+            return
+
+        target = dl_url or fb_url or info.get("url") or "https://cxtoolshed.rbvi.ucsf.edu/apps/chimeraxpdbprint"
+        QtGui.QDesktopServices.openUrl(QtCore.QUrl(str(target)))
 
     def _on_dismiss_update(self):
         info = self._pending_update_info or {}

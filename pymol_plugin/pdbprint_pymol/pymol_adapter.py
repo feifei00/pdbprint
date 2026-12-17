@@ -35,6 +35,34 @@ def get_loaded_objects(cmd_override=None):
     return objs
 
 
+def get_enabled_objects(cmd_override=None):
+    """Return list of currently enabled (visible) PyMOL object names."""
+    cmd = _get_cmd(cmd_override)
+    try:
+        return list(cmd.get_object_list("(enabled)"))
+    except Exception:
+        return get_loaded_objects(cmd_override=cmd)
+
+
+def selection_exists(selection, cmd_override=None):
+    """Return True if a PyMOL object name or selection expression is currently valid."""
+    sel = (selection or "").strip()
+    if not sel:
+        return False
+    if sel in ("all", "enabled"):
+        return True
+    cmd = _get_cmd(cmd_override)
+    objs = get_loaded_objects(cmd_override=cmd)
+    if objs and sel in objs:
+        return True
+    if hasattr(cmd, "count_atoms"):
+        try:
+            return int(cmd.count_atoms(f"({sel})")) > 0
+        except Exception:
+            return False
+    return bool(not objs)
+
+
 def fetch_pdb_structure(pdb_id, cmd_override=None):
     """Fetch a PDB/mmCIF structure into PyMOL by 4-char ID."""
     cmd = _get_cmd(cmd_override)
@@ -56,6 +84,14 @@ def _color_tuple_to_u8(cmd, color_id):
                 int(max(0, min(255, round(float(tup[1]) * 255.0)))),
                 int(max(0, min(255, round(float(tup[2]) * 255.0)))),
             )
+            _COLOR_CACHE[color_id] = rgb
+            return rgb
+    except Exception:
+        pass
+    try:
+        cid_int = int(color_id)
+        if cid_int >= 0x40000000:
+            rgb = ((cid_int >> 16) & 0xFF, (cid_int >> 8) & 0xFF, cid_int & 0xFF)
             _COLOR_CACHE[color_id] = rgb
             return rgb
     except Exception:
@@ -215,44 +251,90 @@ def extract_atoms_for_fused_surface(
 ):
     """
     Extract atom `(coords, radii, rgb_u8)` grouped for single or per-chain fused surface generation.
-    Must run on PyMOL's main thread (reads `cmd.get_model` & `cmd.get_color_tuple`).
+    Must run on PyMOL's main thread (reads `cmd.iterate_state` & `cmd.get_color_tuple`).
     Returns list of `(part_name, coords_f64, radii_f32, rgb_u8)`.
     """
     cmd = _get_cmd(cmd_override)
     sel = (selection or "all").strip() or "all"
     _COLOR_CACHE.clear()
 
-    # Prefer visible non-solvent atoms; fallback to all non-solvent if nothing has rep visible
-    model = cmd.get_model(f"({sel}) and not solvent and visible")
-    atoms = getattr(model, "atom", []) or []
-    if not atoms:
-        model = cmd.get_model(f"({sel}) and not solvent")
+    rows = []
+    if hasattr(cmd, "iterate_state"):
+        try:
+            state = int(cmd.get_state()) if hasattr(cmd, "get_state") else 1
+        except Exception:
+            state = 1
+        if state <= 0:
+            state = 1
+        raw_rows = []
+        cmd.iterate_state(
+            state,
+            f"({sel}) and not solvent and visible",
+            "rows.append((chain, x, y, z, vdw, color, elem, b))",
+            space={"rows": raw_rows},
+        )
+        if not raw_rows:
+            cmd.iterate_state(
+                state,
+                f"({sel}) and not solvent",
+                "rows.append((chain, x, y, z, vdw, color, elem, b))",
+                space={"rows": raw_rows},
+            )
+        rows = [
+            (
+                cid,
+                (float(x), float(y), float(z)),
+                vdw,
+                col_id,
+                elem,
+                b,
+            )
+            for (cid, x, y, z, vdw, col_id, elem, b) in raw_rows
+        ]
+    else:
+        # Minimal test-mock fallback when `iterate_state` is absent
+        model = cmd.get_model(f"({sel}) and not solvent and visible")
         atoms = getattr(model, "atom", []) or []
-    if not atoms:
+        if not atoms:
+            model = cmd.get_model(f"({sel}) and not solvent")
+            atoms = getattr(model, "atom", []) or []
+        rows = [
+            (
+                getattr(a, "chain", ""),
+                a.coord,
+                getattr(a, "vdw", 1.7),
+                getattr(a, "color", 0),
+                getattr(a, "symbol", ""),
+                getattr(a, "b", 100.0),
+            )
+            for a in atoms
+        ]
+
+    if not rows:
         return []
 
     check_plddt = exclude_plddt_below is not None
     if check_plddt:
-        bvals = [float(getattr(a, "b", 100.0)) for a in atoms]
+        bvals = [float(r[5]) for r in rows]
         if max(bvals) > 100.5 or min(bvals) < 0.0 or (max(bvals) - min(bvals) < 1e-3):
             check_plddt = False
 
     groups = defaultdict(lambda: ([], [], []))
     cutoff = float(exclude_plddt_below) if check_plddt else -1.0
 
-    for a in atoms:
-        if (getattr(a, "symbol", "") or "").strip().upper() == "H":
+    for cid_raw, coord, vdw_raw, col_id, elem, b_val in rows:
+        if (elem or "").strip().upper() == "H":
             continue
-        if check_plddt and float(getattr(a, "b", 100.0)) < cutoff:
+        if check_plddt and float(b_val) < cutoff:
             continue
-        cid = (getattr(a, "chain", "") or "_").strip() or "_"
-        key = f"chain_{cid}" if parts_mode == "per_chain" else (sel if sel != "all" else "protein")
-        vdw = float(getattr(a, "vdw", 1.7) or 1.7)
+        cid = (cid_raw or "_").strip() or "_"
+        key = f"chain_{cid}" if parts_mode == "per_chain" else (sel if sel not in ("all", "enabled") else "protein")
+        vdw = float(vdw_raw or 1.7)
         if vdw <= 0.1:
             vdw = 1.7
-        rgb = _color_tuple_to_u8(cmd, getattr(a, "color", 0))
+        rgb = _color_tuple_to_u8(cmd, col_id)
         coords_l, rad_l, rgb_l = groups[key]
-        coords_l.append(a.coord)
+        coords_l.append(coord)
         rad_l.append(vdw)
         rgb_l.append(rgb)
 

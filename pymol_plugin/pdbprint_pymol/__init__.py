@@ -1,6 +1,6 @@
 """PyMOL Plugin entry point for PDBPrint Multi-Color Protein 3D Printing (Native 3MF)."""
 
-PLUGIN_VERSION = "0.6.5"
+PLUGIN_VERSION = "0.6.6"
 
 from .core.color_quant import apply_color_quantization
 from .core.export_3mf import export_parts_to_3mf

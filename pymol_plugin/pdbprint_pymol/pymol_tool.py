@@ -48,8 +48,10 @@ from .pymol_adapter import (
     extract_atoms_for_fused_surface,
     extract_parts_via_wrl,
     fetch_pdb_structure,
+    get_enabled_objects,
     get_loaded_objects,
     hide_low_plddt_pymol,
+    selection_exists,
 )
 
 _Signal = getattr(QtCore, "Signal", None) or QtCore.pyqtSignal
@@ -361,6 +363,10 @@ class PDBPrintPyMolDialog(QtWidgets.QDialog):
         self.lbl_header.setStyleSheet(
             f'font-family: "{fam}"; font-size: 13pt; font-weight: bold; color: #0F172A;'
         )
+        self.lbl_version.setStyleSheet(
+            f'font-family: "{fam}"; font-size: 9pt; font-weight: bold; '
+            "color: #334155; background: #E2E8F0; padding: 2px 8px; border-radius: 10px;"
+        )
         self.lbl_stats.setStyleSheet(
             f'font-family: "{fam}"; background:#1E293B; color:#F8FAFC; padding:10px 12px; '
             'border-radius:6px; font-size:10pt;'
@@ -396,7 +402,9 @@ class PDBPrintPyMolDialog(QtWidgets.QDialog):
         top = QtWidgets.QHBoxLayout()
         self.lbl_header = QtWidgets.QLabel()
         self.lbl_header.setStyleSheet("font-size: 17px; font-weight: bold; color: #0F172A;")
+        self.lbl_version = QtWidgets.QLabel(f"v{self._app_version}")
         top.addWidget(self.lbl_header)
+        top.addWidget(self.lbl_version)
         top.addStretch(1)
         self.lbl_lang = QtWidgets.QLabel()
         self.cmb_lang = QtWidgets.QComboBox()
@@ -807,8 +815,9 @@ class PDBPrintPyMolDialog(QtWidgets.QDialog):
 
     def _apply_i18n(self):
         tr = self._tr()
-        self.setWindowTitle(tr["pymol_title"])
+        self.setWindowTitle(f"{tr['pymol_title']} · v{self._app_version}")
         self.lbl_header.setText(tr["header_title"])
+        self.lbl_version.setText(f"v{self._app_version}")
         self.lbl_lang.setText(tr["lang_label"])
         self.btn_check_update.setText(tr["btn_check_update"])
         self.btn_reset.setText(tr["btn_reset"])
@@ -973,19 +982,41 @@ class PDBPrintPyMolDialog(QtWidgets.QDialog):
     def refresh_objects(self):
         cur = self.cmb_obj.currentText().strip()
         objs = get_loaded_objects(cmd_override=self.cmd_proxy)
+        enabled_objs = get_enabled_objects(cmd_override=self.cmd_proxy)
         self.cmb_obj.blockSignals(True)
         self.cmb_obj.clear()
+        self.cmb_obj.addItem("enabled")
         self.cmb_obj.addItem("all")
         for o in objs:
             self.cmb_obj.addItem(o)
-        if cur and self.cmb_obj.findText(cur) >= 0:
+        if cur and (cur in ("enabled", "all") or cur in objs):
             self.cmb_obj.setCurrentText(cur)
+        elif enabled_objs:
+            self.cmb_obj.setCurrentText(enabled_objs[0])
         elif objs:
-            self.cmb_obj.setCurrentIndex(1)
+            self.cmb_obj.setCurrentText(objs[0])
+        else:
+            self.cmb_obj.setCurrentText("enabled")
         self.cmb_obj.blockSignals(False)
 
     def _current_selection(self):
-        return self.cmb_obj.currentText().strip() or "all"
+        return self.cmb_obj.currentText().strip() or "enabled"
+
+    def _resolve_valid_selection(self):
+        cur = self._current_selection()
+        if selection_exists(cur, cmd_override=self.cmd_proxy):
+            return cur
+        self.refresh_objects()
+        new_sel = self._current_selection()
+        if new_sel != cur and selection_exists(new_sel, cmd_override=self.cmd_proxy):
+            self.lbl_status.setText(self._tr()["status_sel_autorefreshed"].format(old=cur, new=new_sel))
+        return new_sel
+
+    def _format_pymol_error(self, exc, sel):
+        msg = str(exc or "").strip()
+        if not msg or msg.lower() in ("error:", "error"):
+            return self._tr()["warn_invalid_sel"].format(sel=sel)
+        return msg
 
     def _fetch_pdb(self):
         code = self.txt_fetch.text().strip()
@@ -1019,50 +1050,54 @@ class PDBPrintPyMolDialog(QtWidgets.QDialog):
 
     def _apply_coloring(self, shuffle_seed=None):
         tr = self._tr()
-        sel = self._current_selection()
+        sel = self._resolve_valid_selection()
         pal = self._active_palette_colors()
         strat = self.cmb_strat.currentData()
         self._save_ui_to_prefs()
 
-        if strat in RESIDUE_STRATEGIES:
-            self._last_analysis = None
-            self._last_diag = None
-            counts = apply_residue_coloring_pymol(sel, pal, strategy=strat, cmd_override=self.cmd_proxy)
-            total_res = sum(counts.values())
-            msg = tr["status_res_colored"].format(strat=strat, n_res=total_res, n_colors=len(counts))
-            self.lbl_stats.setText(msg)
-            self.lbl_status.setText(msg)
+        try:
+            if strat in RESIDUE_STRATEGIES:
+                self._last_analysis = None
+                self._last_diag = None
+                counts = apply_residue_coloring_pymol(sel, pal, strategy=strat, cmd_override=self.cmd_proxy)
+                total_res = sum(counts.values())
+                msg = tr["status_res_colored"].format(strat=strat, n_res=total_res, n_colors=len(counts))
+                self.lbl_stats.setText(msg)
+                self.lbl_status.setText(msg)
+                return True
+
+            analysis = analyze_pymol_chains(
+                selection=sel,
+                contact_dist=float(self.prefs.get("contact_dist", 7.0)),
+                cmd_override=self.cmd_proxy,
+            )
+            chain_hex, (valid_chains, groups) = assign_homology_colors(
+                analysis,
+                pal,
+                strategy=strat,
+                shuffle_seed=shuffle_seed,
+            )
+            if not chain_hex:
+                QtWidgets.QMessageBox.warning(self, tr["warn_title"], tr["warn_no_chains"])
+                return False
+            apply_chain_colors(sel, chain_hex, cmd_override=self.cmd_proxy)
+            diag = evaluate_coloring_diagnostics(analysis, chain_hex, len(pal), strategy=strat)
+
+            self._last_analysis = analysis
+            self._last_diag = diag
+            self._last_stats_mode = "actual"
+            self.chain_hex = chain_hex
+            self.valid_chains = valid_chains
+            self.groups = groups
+            self._render_stats_card(chain_hex, diag, mode="actual")
+            used_cols = diag["n_used"]
+            self.lbl_status.setText(tr["status_colored"].format(
+                used=used_cols, n_groups=len(groups), n_chains=len(chain_hex)
+            ))
             return True
-
-        analysis = analyze_pymol_chains(
-            selection=sel,
-            contact_dist=float(self.prefs.get("contact_dist", 7.0)),
-            cmd_override=self.cmd_proxy,
-        )
-        chain_hex, (valid_chains, groups) = assign_homology_colors(
-            analysis,
-            pal,
-            strategy=strat,
-            shuffle_seed=shuffle_seed,
-        )
-        if not chain_hex:
-            QtWidgets.QMessageBox.warning(self, tr["warn_title"], tr["warn_no_chains"])
+        except Exception as exc:
+            QtWidgets.QMessageBox.warning(self, tr["warn_title"], self._format_pymol_error(exc, sel))
             return False
-        apply_chain_colors(sel, chain_hex, cmd_override=self.cmd_proxy)
-        diag = evaluate_coloring_diagnostics(analysis, chain_hex, len(pal), strategy=strat)
-
-        self._last_analysis = analysis
-        self._last_diag = diag
-        self._last_stats_mode = "actual"
-        self.chain_hex = chain_hex
-        self.valid_chains = valid_chains
-        self.groups = groups
-        self._render_stats_card(chain_hex, diag, mode="actual")
-        used_cols = diag["n_used"]
-        self.lbl_status.setText(tr["status_colored"].format(
-            used=used_cols, n_groups=len(groups), n_chains=len(chain_hex)
-        ))
-        return True
 
     def _shuffle_coloring(self):
         self._apply_coloring(shuffle_seed=random.randint(1, 999999))
@@ -1107,7 +1142,7 @@ class PDBPrintPyMolDialog(QtWidgets.QDialog):
 
     def _collect_job(self, mode="export", out_path=None):
         tr = self._tr()
-        sel = self._current_selection()
+        sel = self._resolve_valid_selection()
         if self.chk_plddt.isChecked():
             hide_low_plddt_pymol(sel, threshold=float(self.spn_plddt.value()), cmd_override=self.cmd_proxy)
 
@@ -1221,19 +1256,20 @@ class PDBPrintPyMolDialog(QtWidgets.QDialog):
         if self._is_busy():
             return
         self._save_ui_to_prefs()
+        sel = self._current_selection()
         try:
             job = self._collect_job(mode="inspect")
             self._start_worker(job)
         except Exception as exc:
-            QtWidgets.QMessageBox.warning(self, self._tr()["warn_title"], str(exc))
+            QtWidgets.QMessageBox.warning(self, self._tr()["warn_title"], self._format_pymol_error(exc, sel))
 
     def _export_3mf(self):
         if self._is_busy():
             return
         self._save_ui_to_prefs()
         tr = self._tr()
-        sel = self._current_selection()
-        base = "protein" if sel in ("all", "") else sel.replace(" ", "_")
+        sel = self._resolve_valid_selection()
+        base = "protein" if sel in ("all", "enabled", "") else sel.replace(" ", "_")
         out_dir = self.txt_dir.text().strip() or os.path.expanduser("~/Desktop")
         default_path = os.path.join(out_dir, f"{base}_pdbprint.3mf")
         out_path, _ = QtWidgets.QFileDialog.getSaveFileName(self, tr["save_file_title"], default_path, "3MF (*.3mf)")
@@ -1243,7 +1279,7 @@ class PDBPrintPyMolDialog(QtWidgets.QDialog):
             job = self._collect_job(mode="export", out_path=out_path)
             self._start_worker(job)
         except Exception as exc:
-            QtWidgets.QMessageBox.warning(self, tr["warn_title"], str(exc))
+            QtWidgets.QMessageBox.warning(self, tr["warn_title"], self._format_pymol_error(exc, sel))
 
     def _one_click_workflow(self):
         if self._is_busy():
