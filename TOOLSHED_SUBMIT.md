@@ -5,7 +5,7 @@
 ---
 
 ## 1. 待上传 Wheel 文件路径
-`E:\分子模型打印系统开发\chimerax-protein3mf\dist\chimerax_pdbprint-0.6.2-py3-none-any.whl`
+`E:\分子模型打印系统开发\chimerax-protein3mf\dist\chimerax_pdbprint-0.6.3-py3-none-any.whl`
 
 ---
 

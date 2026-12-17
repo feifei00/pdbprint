@@ -12,7 +12,7 @@ ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BLENDER_ADDON_DIR = os.path.join(ROOT_DIR, "blender_addon", "pdbprint_blender")
 CORE_DIR = os.path.join(ROOT_DIR, "src", "core")
 DIST_DIR = os.path.join(ROOT_DIR, "dist")
-VERSION = "0.6.2"
+VERSION = "0.6.3"
 
 _EXT_LICENSE_TEXT = """GNU GENERAL PUBLIC LICENSE
 Version 3, 29 June 2007 (or any later version)

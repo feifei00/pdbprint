@@ -27,7 +27,7 @@ from .coloring import (
     apply_residue_coloring,
     smart_color_chains,
 )
-from .export_3mf import export_parts_to_3mf
+from .cx_surface import compute_ses_surface_staged, project_atom_colors_to_vertices
 from .i18n import I18N
 from .magnets import (
     MagnetSpec,
@@ -188,6 +188,64 @@ class _ExportWorker(QtCore.QThread):
             self.failed.emit(str(exc))
 
 
+class _FuseSurfaceWorker(QtCore.QThread):
+    """Background worker running ChimeraX C++ SES surface + multi-threaded cKDTree color projection off the GUI thread."""
+
+    progress = _Signal(int, str)
+    finished_ok = _Signal(dict)
+    cancelled = _Signal()
+    failed = _Signal(str)
+
+    def __init__(self, struct_obj, xyz, radii, atom_rgba, probe, grid, zone_dist, parent=None):
+        super().__init__(parent)
+        self.struct_obj = struct_obj
+        self.xyz = xyz
+        self.radii = radii
+        self.atom_rgba = atom_rgba
+        self.probe = probe
+        self.grid = grid
+        self.zone_dist = zone_dist
+        self.cancel_event = threading.Event()
+
+    def cancel(self):
+        self.cancel_event.set()
+
+    def run(self):
+        try:
+            va, na, ta, used_grid = compute_ses_surface_staged(
+                self.xyz,
+                self.radii,
+                probe_radius=self.probe,
+                grid_spacing=self.grid,
+                progress_cb=self.progress.emit,
+                cancel_event=self.cancel_event,
+            )
+            if self.cancel_event.is_set():
+                raise InterruptedError("Operation cancelled")
+
+            self.progress.emit(88, "stage_fuse_color")
+            vc = project_atom_colors_to_vertices(
+                va, self.xyz, self.atom_rgba, zone_dist=self.zone_dist
+            )
+            if self.cancel_event.is_set():
+                raise InterruptedError("Operation cancelled")
+
+            self.progress.emit(100, "stage_fuse_color")
+            self.finished_ok.emit({
+                "struct_obj": self.struct_obj,
+                "va": va,
+                "na": na,
+                "ta": ta,
+                "vc": vc,
+                "used_grid": used_grid,
+                "req_grid": self.grid,
+            })
+        except InterruptedError:
+            self.cancelled.emit()
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
 class PDBPrintTool(ToolInstance):
     SESSION_ENDURING = False
     SESSION_SAVE = False
@@ -217,6 +275,8 @@ class PDBPrintTool(ToolInstance):
         }
         self._loading_prefs = True
         self._worker = None
+        self._fuse_worker = None
+        self._pending_export_path = None
         self._task_t0 = 0.0
 
         self.tool_window = MainToolWindow(self)
@@ -232,9 +292,10 @@ class PDBPrintTool(ToolInstance):
         self.tool_window.manage(None)
 
     def delete(self):
-        if self._worker is not None and self._worker.isRunning():
-            self._worker.cancel()
-            self._worker.wait(3000)
+        for w in (self._worker, self._fuse_worker):
+            if w is not None and w.isRunning():
+                w.cancel()
+                w.wait(3000)
         try:
             self._elapsed_timer.stop()
         except Exception:
@@ -440,7 +501,7 @@ class PDBPrintTool(ToolInstance):
         fuse_btns = QtWidgets.QHBoxLayout()
         self.btn_fuse = QtWidgets.QPushButton()
         self.btn_fuse.setMinimumHeight(34)
-        self.btn_fuse.clicked.connect(self._fuse_and_project)
+        self.btn_fuse.clicked.connect(lambda _checked=False: self._fuse_and_project())
         self.btn_proj_only = QtWidgets.QPushButton()
         self.btn_proj_only.setMinimumHeight(34)
         self.btn_proj_only.clicked.connect(self._manual_reproject_only)
@@ -1383,17 +1444,21 @@ class PDBPrintTool(ToolInstance):
     def _reproject_surfaces(self, struct_obj, force=False):
         if not force and not self.chk_auto_reproject.isChecked():
             return False
-        mid = struct_obj.id_string
+        atoms = getattr(struct_obj, "atoms", None)
+        if atoms is None or len(atoms) == 0:
+            return False
         zone_dist = round(self.spin_zone.value(), 1)
+        xyz = np.asarray(atoms.coords, dtype=np.float32)
+        rgba = np.asarray(atoms.colors, dtype=np.uint8)
         reprojected = False
         for child in struct_obj.child_models():
             if "surface" in (child.name or "").lower():
-                run(
-                    self.session,
-                    f"color zone #{child.id_string} near #{mid} distance {zone_dist} sharpEdges true",
-                    log=False,
-                )
-                reprojected = True
+                verts = getattr(child, "vertices", None)
+                if verts is not None and len(verts) > 0:
+                    child.vertex_colors = project_atom_colors_to_vertices(
+                        verts, xyz, rgba, zone_dist=zone_dist
+                    )
+                    reprojected = True
         return reprojected
 
     def _manual_reproject_only(self):
@@ -1578,7 +1643,9 @@ class PDBPrintTool(ToolInstance):
             )
         return True
 
-    def _fuse_and_project(self):
+    def _fuse_and_project(self, then_export_path=None):
+        if self._is_busy():
+            return False
         structs = all_atomic_structures(self.session)
         if not structs:
             QtWidgets.QMessageBox.warning(self.tool_window.ui_area, self._tr("warn_title"), self._tr("warn_no_struct"))
@@ -1590,7 +1657,9 @@ class PDBPrintTool(ToolInstance):
         grid = round(self.spin_grid.value(), 2)
         zone_dist = round(self.spin_zone.value(), 1)
 
-        self._set_busy(True, cancellable=False, indeterminate=True, status_key="status_fuse_busy")
+        if self._task_t0 <= 0:
+            self._task_t0 = time.perf_counter()
+
         try:
             clear_print_helper_models(self.session, prefixes=("Print_",))
             if self.chk_clean_lig.isChecked():
@@ -1601,28 +1670,101 @@ class PDBPrintTool(ToolInstance):
 
             run(self.session, f"hide #{mid} atoms,cartoons", log=False)
             run(self.session, f"surface close #{mid}", log=False)
+            old_surfs = [cm for cm in struct_obj.child_models() if "surface" in (cm.name or "").lower()]
+            if old_surfs:
+                self.session.models.close(old_surfs)
 
-            surfs = run(
-                self.session,
-                f"surface #{mid} enclose #{mid} probeRadius {probe} gridSpacing {grid}",
-                log=False,
-            )
-            surf_obj = surfs[0] if isinstance(surfs, (list, tuple)) else surfs
-            surf_id = surf_obj.id_string
+            atoms = struct_obj.atoms
+            if atoms is None or len(atoms) == 0:
+                self._task_t0 = 0.0
+                QtWidgets.QMessageBox.warning(self.tool_window.ui_area, self._tr("warn_title"), self._tr("warn_no_struct"))
+                return False
 
-            run(
-                self.session,
-                f"color zone #{surf_id} near #{mid} distance {zone_dist} sharpEdges true",
-                log=False,
-            )
-            self.lbl_status.setText(self._tr("status_fuse_ok", surf_id=surf_id))
-            return True
+            radii = np.asarray(atoms.radii, dtype=np.float32)
+            valid = np.isfinite(radii) & (radii > 0.0)
+            if not np.any(valid):
+                self._task_t0 = 0.0
+                QtWidgets.QMessageBox.warning(self.tool_window.ui_area, self._tr("warn_title"), self._tr("warn_no_struct"))
+                return False
+
+            xyz = np.asarray(atoms.coords, dtype=np.float32)[valid].copy()
+            radii = radii[valid].copy()
+            rgba = np.asarray(atoms.colors, dtype=np.uint8)[valid].copy()
         except Exception as e:
+            self._task_t0 = 0.0
             self.lbl_status.setText(self._tr("status_fuse_err", err=e))
             QtWidgets.QMessageBox.critical(self.tool_window.ui_area, self._tr("err_fuse_title"), str(e))
             return False
-        finally:
-            self._set_busy(False)
+
+        self._pending_export_path = then_export_path
+        self._set_busy(True, cancellable=True, indeterminate=False, status_key="stage_fuse_sas")
+        self.btn_cancel_task.setEnabled(True)
+        w = _FuseSurfaceWorker(
+            struct_obj, xyz, radii, rgba, probe, grid, zone_dist, parent=self.tool_window.ui_area
+        )
+        w.progress.connect(self._on_worker_progress)
+        w.finished_ok.connect(self._on_fuse_finished)
+        w.cancelled.connect(self._on_fuse_cancelled)
+        w.failed.connect(self._on_fuse_failed)
+        self._fuse_worker = w
+        w.start()
+        return True
+
+    def _on_fuse_finished(self, payload):
+        from chimerax.core.models import Surface
+
+        elapsed = time.perf_counter() - self._task_t0 if self._task_t0 > 0 else 0.0
+        self._fuse_worker = None
+        struct_obj = payload["struct_obj"]
+        va = payload["va"]
+        na = payload["na"]
+        ta = payload["ta"]
+        vc = payload["vc"]
+        used_grid = payload["used_grid"]
+        req_grid = payload["req_grid"]
+
+        surf = Surface("Print_FusedSurface", self.session)
+        surf.set_geometry(va, na, ta)
+        surf.vertex_colors = vc
+        self.session.models.add([surf], parent=struct_obj)
+
+        if used_grid > req_grid + 0.01:
+            self.session.logger.info(
+                f"[PDBPrint] Grid spacing auto-adjusted from {req_grid:.2f} Å to {used_grid:.2f} Å "
+                "to stay within safe RAM budget.",
+            )
+
+        save_path = self._pending_export_path
+        self._pending_export_path = None
+        if save_path:
+            self._start_export_after_extract(save_path)
+            return
+
+        self._set_busy(False)
+        self.lbl_status.setText(
+            self._tr(
+                "status_fuse_ok",
+                surf_id=surf.id_string,
+                n_tris=len(ta),
+                grid=used_grid,
+                elapsed=elapsed,
+            )
+        )
+
+    def _on_fuse_cancelled(self):
+        self._pending_export_path = None
+        self._fuse_worker = None
+        self._set_busy(False)
+        self.btn_cancel_task.setEnabled(True)
+        self.lbl_status.setText(self._tr("status_cancelled"))
+
+    def _on_fuse_failed(self, err):
+        self._pending_export_path = None
+        self._fuse_worker = None
+        self._set_busy(False)
+        self.btn_cancel_task.setEnabled(True)
+        self.lbl_status.setText(self._tr("status_fuse_err", err=err))
+        QtWidgets.QMessageBox.critical(self.tool_window.ui_area, self._tr("err_fuse_title"), err)
 
     def _build_cartoon(self):
         structs = all_atomic_structures(self.session)
@@ -1830,10 +1972,18 @@ class PDBPrintTool(ToolInstance):
             self.lbl_elapsed.hide()
             self.btn_cancel_task.hide()
 
+    def _is_busy(self):
+        return (
+            (self._worker is not None and self._worker.isRunning())
+            or (self._fuse_worker is not None and self._fuse_worker.isRunning())
+        )
+
     def _cancel_active_worker(self):
-        if self._worker is not None and self._worker.isRunning():
-            self._worker.cancel()
-            self.btn_cancel_task.setEnabled(False)
+        self._pending_export_path = None
+        for w in (self._worker, self._fuse_worker):
+            if w is not None and w.isRunning():
+                w.cancel()
+                self.btn_cancel_task.setEnabled(False)
 
     def _collect_worker_cfg(self, save_path=None):
         carry = bool(self.chk_carry_colors.isChecked())
@@ -1953,7 +2103,7 @@ class PDBPrintTool(ToolInstance):
         try:
             ver = importlib_metadata.version("ChimeraX-PDBPrint")
         except Exception:
-            ver = "0.4.1"
+            ver = "0.6.3"
         slicer = self.combo_slicer.currentData() or "bambu"
         url = f"https://pdbprint.com/?source=chimerax&version={ver}&slicer={slicer}"
         QtGui.QDesktopServices.openUrl(QtCore.QUrl(url))
@@ -2049,7 +2199,7 @@ class PDBPrintTool(ToolInstance):
         return parts
 
     def _preview_mesh_and_cost(self):
-        if self._worker is not None and self._worker.isRunning():
+        if self._is_busy():
             return
         self._task_t0 = time.perf_counter()
         self._set_busy(True, cancellable=False, indeterminate=True, status_key="stage_extract")
@@ -2060,8 +2210,22 @@ class PDBPrintTool(ToolInstance):
             return
         self._launch_worker("preview", parts, self._collect_worker_cfg())
 
+    def _start_export_after_extract(self, save_path):
+        self._set_busy(True, cancellable=False, indeterminate=True, status_key="stage_extract")
+        try:
+            parts = self._extract_raw_parts_from_ui()
+            if not parts:
+                self._set_busy(False)
+                QtWidgets.QMessageBox.warning(self.tool_window.ui_area, self._tr("warn_title"), self._tr("warn_no_mesh"))
+                return
+            self._launch_worker("export", parts, self._collect_worker_cfg(save_path=save_path))
+        except Exception as e:
+            self._set_busy(False)
+            self.lbl_status.setText(self._tr("status_export_err", err=e))
+            QtWidgets.QMessageBox.critical(self.tool_window.ui_area, self._tr("err_export_title"), str(e))
+
     def _export_3mf(self, auto_fuse=False):
-        if self._worker is not None and self._worker.isRunning():
+        if self._is_busy():
             return
         structs = all_atomic_structures(self.session)
         raw_name = (structs[0].name if structs else "protein") or "protein"
@@ -2096,18 +2260,7 @@ class PDBPrintTool(ToolInstance):
             else:
                 if not self._apply_colors(shuffle=False):
                     return
-                if not self._fuse_and_project():
-                    return
-
-        self._set_busy(True, cancellable=False, indeterminate=True, status_key="stage_extract")
-        try:
-            parts = self._extract_raw_parts_from_ui()
-            if not parts:
-                self._set_busy(False)
-                QtWidgets.QMessageBox.warning(self.tool_window.ui_area, self._tr("warn_title"), self._tr("warn_no_mesh"))
+                self._fuse_and_project(then_export_path=save_path)
                 return
-            self._launch_worker("export", parts, self._collect_worker_cfg(save_path=save_path))
-        except Exception as e:
-            self._set_busy(False)
-            self.lbl_status.setText(self._tr("status_export_err", err=e))
-            QtWidgets.QMessageBox.critical(self.tool_window.ui_area, self._tr("err_export_title"), str(e))
+
+        self._start_export_after_extract(save_path)

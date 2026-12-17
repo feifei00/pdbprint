@@ -9,7 +9,7 @@ from .panel import CLASSES as PANEL_CLASSES
 bl_info = {
     "name": "PDBPrint Multi-Color 3MF Studio",
     "author": "Yunjie Shi (shiyunjie@gmail.com)",
-    "version": (0, 6, 2),
+    "version": (0, 6, 3),
     "blender": (3, 6, 0),
     "location": "View3D > Sidebar (N) > PDBPrint | File > Export > PDBPrint 3MF (.3mf)",
     "description": "Export watertight single-mesh paint_color 3MF from MolecularNodes and Blender meshes",

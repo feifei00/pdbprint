@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "pdbprint_blender"
-version = "0.6.2"
+version = "0.6.3"
 name = "PDBPrint Multi-Color 3MF Studio"
 tagline = "Export single-mesh multi-color 3MF from MolecularNodes"
 maintainer = "Yunjie Shi <shiyunjie@gmail.com>"

@@ -34,18 +34,18 @@ Multi-color protein and molecular 3D printing studio for **UCSF ChimeraX**, **Py
 
 ## Quick Start (PyMOL)
 
-1. Download **`PyMOL-PDBPrint-v0.6.2.zip`** (from [dist/](dist) or GitHub Releases).
-2. In PyMOL, open **`Plugin → Plugin Manager → Install New Plugin → Choose file...`** and select `PyMOL-PDBPrint-v0.6.2.zip` (zero external `pip` dependencies; pure NumPy, works even without SciPy).
+1. Download **`PyMOL-PDBPrint-v0.6.3.zip`** (from [dist/](dist) or GitHub Releases).
+2. In PyMOL, open **`Plugin → Plugin Manager → Install New Plugin → Choose file...`** and select `PyMOL-PDBPrint-v0.6.3.zip` (zero external `pip` dependencies; pure NumPy, works even without SciPy).
 3. Launch the studio via **`Plugin → PDBPrint Studio (3D Print 3MF)...`**, or run PyMOL commands:
    - **`pdbprint`** — opens the studio window (bilingual 中文 / EN, background worker + progress bar).
    - **`pdbprint_export out.3mf, selection=all, mode=fused, size_mm=120, grid=0.65`** — one-line headless multi-color `.3mf` export (supports `mode=fused` pure-NumPy watertight Surface Nets or `mode=wrl` to capture Cartoon/Sticks/Spheres).
 
 ## Quick Start (Blender 3.6–4.5+ & MolecularNodes)
 
-1. Download **`pdbprint_blender-0.6.2.zip`** (from [dist/](dist) or GitHub Releases).
+1. Download **`pdbprint_blender-0.6.3.zip`** (from [dist/](dist) or GitHub Releases).
 2. In Blender:
-   - **Blender 4.2+**: **`Edit → Preferences → Get Extensions → ▾ (top-right arrow) → Install from Disk...`** → select `pdbprint_blender-0.6.2.zip`.
-   - **Blender 3.6–4.1**: **`Edit → Preferences → Add-ons → Install...`** → select `pdbprint_blender-0.6.2.zip` and enable **PDBPrint Multi-Color 3MF Studio**.
+   - **Blender 4.2+**: **`Edit → Preferences → Get Extensions → ▾ (top-right arrow) → Install from Disk...`** → select `pdbprint_blender-0.6.3.zip`.
+   - **Blender 3.6–4.1**: **`Edit → Preferences → Add-ons → Install...`** → select `pdbprint_blender-0.6.3.zip` and enable **PDBPrint Multi-Color 3MF Studio**.
 3. Open **3D Viewport Sidebar (`N`) → `PDBPrint`** tab (or **`File → Export → PDBPrint Multi-Color 3MF (.3mf)`**) — automatically extracts evaluated **MolecularNodes** Geometry Nodes instances, `Color` attributes, Principled BSDF materials, removes cavities, and exports native single-mesh `paint_color` `.3mf`.
 
 ## Optional Dependency (`manifold3d`)
