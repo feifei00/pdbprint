@@ -10,7 +10,7 @@ UPDATE_URL = "https://pdbprint.com/version.json"
 DEFAULT_RELEASE_URL = "https://github.com/feifei00/pdbprint/releases/latest"
 DEFAULT_TOOLSHED_URL = "https://cxtoolshed.rbvi.ucsf.edu/apps/chimeraxpdbprint"
 CHECK_INTERVAL_SEC = 86400
-HTTP_TIMEOUT_SEC = 2.5
+HTTP_TIMEOUT_SEC = 6.0
 _MAX_RESPONSE_BYTES = 65536
 
 
