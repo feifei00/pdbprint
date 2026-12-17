@@ -1,0 +1,176 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>PDBPrint — Multi-Color Protein &amp; Molecule 3D Print Studio</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
+      line-height: 1.6;
+      color: #1e293b;
+      max-width: 920px;
+      margin: 24px auto;
+      padding: 0 18px 40px;
+      background: #ffffff;
+    }
+    .top-bar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      border-bottom: 2px solid #0f766e;
+      padding-bottom: 10px;
+      margin-bottom: 18px;
+    }
+    h1 { font-size: 1.65em; margin: 0; color: #0f172a; }
+    h2 {
+      font-size: 1.22em;
+      color: #0f766e;
+      margin-top: 26px;
+      border-bottom: 1px solid #e2e8f0;
+      padding-bottom: 4px;
+    }
+    h3 { font-size: 1.04em; color: #1e293b; margin-top: 14px; margin-bottom: 4px; }
+    .lang-pill {
+      display: inline-block;
+      padding: 4px 12px;
+      border-radius: 999px;
+      background: #f0fdfa;
+      border: 1px solid #99f6e4;
+      color: #0f766e;
+      font-weight: 600;
+      text-decoration: none;
+      font-size: 0.9em;
+    }
+    .lead {
+      background: #f8fafc;
+      border-left: 4px solid #0f766e;
+      padding: 10px 14px;
+      border-radius: 4px;
+      margin: 12px 0 18px;
+    }
+    .gallery {
+      width: 100%;
+      border-collapse: separate;
+      border-spacing: 12px 0;
+      margin: 12px 0 16px;
+    }
+    .gallery td {
+      width: 33.3%;
+      vertical-align: top;
+      background: #f8fafc;
+      border: 1px solid #e2e8f0;
+      border-radius: 8px;
+      padding: 8px;
+    }
+    .gallery img {
+      width: 100%;
+      height: auto;
+      border-radius: 6px;
+      display: block;
+    }
+    .caption {
+      font-size: 0.86em;
+      color: #475569;
+      margin-top: 6px;
+    }
+    code {
+      background: #f1f5f9;
+      padding: 1px 5px;
+      border-radius: 4px;
+      font-family: Consolas, "Courier New", monospace;
+      font-size: 0.92em;
+    }
+    ul, ol { padding-left: 22px; }
+    li { margin-bottom: 5px; }
+    .note {
+      background: #fffbeb;
+      border: 1px solid #fde68a;
+      border-radius: 6px;
+      padding: 9px 13px;
+      font-size: 0.93em;
+      margin-top: 10px;
+    }
+  </style>
+</head>
+<body>
+  <div class="top-bar">
+    <h1>PDBPrint — Multi-Color Protein &amp; Molecule 3D Print Studio</h1>
+    <a class="lang-pill" href="pdbprint_zh.html">中文帮助文档 →</a>
+  </div>
+
+  <div class="lead">
+    <strong>PDBPrint</strong> turns UCSF ChimeraX structures into watertight, multi-color <code>.3mf</code> files ready for
+    <strong>Bambu Studio</strong>, <strong>OrcaSlicer</strong>, and <strong>PrusaSlicer MMU</strong> — exporting a
+    <strong>single closed mesh per part</strong> with per-triangle <code>paint_color</code> / <code>mmu_segmentation</code>
+    attributes instead of fragile split sub-objects.
+    <br />
+    Launch via <strong>Tools → General → PDBPrint</strong> or run command <code>pdbprint</code>.
+  </div>
+
+  <h2>Real Multi-Color 3D Printed Examples</h2>
+  <table class="gallery">
+    <tr>
+      <td>
+        <img src="images/showcase-pocket.jpg" alt="Enzyme pocket with bound ligand (PDB 6FS8)" />
+        <div class="caption"><strong>Enzyme Pocket + Bound Ligand (PDB: 6FS8)</strong><br />Enclosed pocket surface with crisp multi-color ball-and-stick ligand.</div>
+      </td>
+      <td>
+        <img src="images/showcase-antibody.jpg" alt="Multi-subunit Y-shaped antibody print" />
+        <div class="caption"><strong>Multi-Subunit Antibody Complex</strong><br />Homologous chains reuse filament slots while adjacent chains keep sharp boundaries.</div>
+      </td>
+      <td>
+        <img src="images/showcase-molecule.jpg" alt="Small molecule CPK and aromatic pi-rings" />
+        <div class="caption"><strong>CPK Molecule + Delocalized π-Rings</strong><br />Watertight atom spheres, multi-order bonds, and aromatic rings.</div>
+      </td>
+    </tr>
+  </table>
+
+  <h2>Step 1 &amp; 2: Filament Swatches &amp; Automated Coloring</h2>
+  <ul>
+    <li><strong>Filament Presets</strong>: Load, edit, save, import, or export JSON palettes (2–15 filament slots).</li>
+    <li><strong>Homology-Aware Chain Coloring</strong>: Groups identical polymer sequences automatically and runs contact-graph coloring so touching chains never clash while identical chains reuse filament slots.</li>
+    <li><strong>Secondary Structure &amp; AlphaFold pLDDT</strong>: Color helices/sheets/coils or 4-band AlphaFold confidence bins directly, plus one-click <strong>Color Group</strong> or per-chain overrides.</li>
+  </ul>
+
+  <h2>Step 3: Printable Structure Builders</h2>
+  <h3>Surface Tab</h3>
+  <ul>
+    <li>Builds a single watertight solvent-excluded enclosed surface (<code>surface enclose</code>) and projects sharp chain/ligand colors onto the mesh.</li>
+    <li>Optional cleanup deletes solvent/ligands and hides non-surface pseudobonds before surface generation.</li>
+  </ul>
+
+  <h3>Cartoon Ribbon Tab</h3>
+  <ul>
+    <li>Thickens oval β-sheets/α-helices and round coils for physical printability.</li>
+    <li><strong>Backbone H-Bond Struts</strong>: Uses ChimeraX's 3D Mills &amp; Dean (<code>find_hbonds</code>) criteria to add solid bridges along α-helices and/or β-sheets. Enable <em>Overlay native N···O H-bond dashes</em> to inspect every strut against true H-bonds before exporting (dashes are excluded from <code>.3mf</code>).</li>
+    <li><strong>Disulfide Bridges &amp; MST Auto-Struts</strong>: Converts CYS SG–SG bonds into solid struts and bridges floating chains/ligands via Minimum Spanning Tree.</li>
+    <li><strong>Small-Molecule Cleanup &amp; Clear Struts</strong>: Enable <em>Delete solvent, ions &amp; small molecules (polymer only)</em> for clean backbone prints, and click <strong>Clear Struts</strong> anytime to remove helper meshes.</li>
+    <li><strong>Safe AlphaFold Tail Trimming</strong>: Automatically protects X-ray crystal B-factors and only trims low-pLDDT disordered tails.</li>
+  </ul>
+
+  <h3>Molecule Tab</h3>
+  <ul>
+    <li>Builds watertight <strong>Ball &amp; Stick</strong>, <strong>Stick</strong>, or <strong>Space-Filling (VDW)</strong> meshes with independent hydrogen scaling, double/triple bonds, and Kekulé vs. delocalized π-ring toruses.</li>
+  </ul>
+
+  <h3>Magnets &amp; Split Tab</h3>
+  <ul>
+    <li>Detects subunit interfaces or slices along X/Y/Z planes (Half-Split Pocket Clipping) and places symmetric chamfered magnet pockets using <code>manifold3d</code> Booleans (with automatic zero-dependency Bambu <code>negative_part</code> fallback).</li>
+  </ul>
+
+  <h2>Step 4: Native Single-Mesh 3MF Export &amp; DFM Check</h2>
+  <ul>
+    <li><strong>Mesh Repair &amp; Cavity Removal</strong>: Welds duplicate vertices, deletes trapped interior negative-volume voids, and optionally subdivides coarse curved facets.</li>
+    <li><strong>CIELAB Color Merging &amp; Snapping</strong>: Merges speckle colors or snaps triangles to your active filament swatches by minimum perceptual ΔE.</li>
+    <li><strong>Auto Print Orientation</strong>: Evaluates 26 directions for minimum toolchanges (AMS purge-saver) or minimum overhang support area.</li>
+    <li><strong>0.45 mm DFM &amp; Color Cost Inspection</strong>: Checks manifoldness, bounding box, 0.45 mm spatial body connectivity, and per-color layer toolchanges.</li>
+    <li><strong>Non-Blocking Background Worker</strong>: Heavy mesh cleanup and 3MF serialization run in a background thread with a live progress bar, elapsed timer, and <strong>Cancel</strong> button.</li>
+  </ul>
+
+  <div class="note">
+    <strong>100% Local &amp; Open Source (MIT)</strong>: All geometry processing and <code>.3mf</code> writing run offline on your machine.<br />
+    Website &amp; browser <code>.3mf</code> inspector: <a href="https://pdbprint.com">https://pdbprint.com</a> &nbsp;|&nbsp;
+    Source &amp; PyMOL/Blender editions: <a href="https://github.com/feifei00/pdbprint">https://github.com/feifei00/pdbprint</a>
+  </div>
+</body>
+</html>

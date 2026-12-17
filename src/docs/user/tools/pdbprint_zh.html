@@ -1,0 +1,174 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <title>PDBPrint — 多色蛋白与分子 3D 打印工作台</title>
+  <style>
+    body {
+      font-family: "Microsoft YaHei", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 920px;
+      margin: 24px auto;
+      padding: 0 18px 40px;
+      background: #ffffff;
+    }
+    .top-bar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      border-bottom: 2px solid #0f766e;
+      padding-bottom: 10px;
+      margin-bottom: 18px;
+    }
+    h1 { font-size: 1.6em; margin: 0; color: #0f172a; }
+    h2 {
+      font-size: 1.2em;
+      color: #0f766e;
+      margin-top: 26px;
+      border-bottom: 1px solid #e2e8f0;
+      padding-bottom: 4px;
+    }
+    h3 { font-size: 1.04em; color: #1e293b; margin-top: 14px; margin-bottom: 4px; }
+    .lang-pill {
+      display: inline-block;
+      padding: 4px 12px;
+      border-radius: 999px;
+      background: #f0fdfa;
+      border: 1px solid #99f6e4;
+      color: #0f766e;
+      font-weight: 600;
+      text-decoration: none;
+      font-size: 0.9em;
+    }
+    .lead {
+      background: #f8fafc;
+      border-left: 4px solid #0f766e;
+      padding: 10px 14px;
+      border-radius: 4px;
+      margin: 12px 0 18px;
+    }
+    .gallery {
+      width: 100%;
+      border-collapse: separate;
+      border-spacing: 12px 0;
+      margin: 12px 0 16px;
+    }
+    .gallery td {
+      width: 33.3%;
+      vertical-align: top;
+      background: #f8fafc;
+      border: 1px solid #e2e8f0;
+      border-radius: 8px;
+      padding: 8px;
+    }
+    .gallery img {
+      width: 100%;
+      height: auto;
+      border-radius: 6px;
+      display: block;
+    }
+    .caption {
+      font-size: 0.86em;
+      color: #475569;
+      margin-top: 6px;
+    }
+    code {
+      background: #f1f5f9;
+      padding: 1px 5px;
+      border-radius: 4px;
+      font-family: Consolas, "Courier New", monospace;
+      font-size: 0.92em;
+    }
+    ul { padding-left: 22px; }
+    li { margin-bottom: 5px; }
+    .note {
+      background: #fffbeb;
+      border: 1px solid #fde68a;
+      border-radius: 6px;
+      padding: 9px 13px;
+      font-size: 0.93em;
+      margin-top: 10px;
+    }
+  </style>
+</head>
+<body>
+  <div class="top-bar">
+    <h1>PDBPrint — 多色蛋白与分子 3D 打印工作台</h1>
+    <a class="lang-pill" href="pdbprint.html">English Documentation →</a>
+  </div>
+
+  <div class="lead">
+    <strong>PDBPrint</strong> 将 ChimeraX 中的蛋白质与分子模型一键转化为水密、可直接送入
+    <strong>Bambu Studio</strong>、<strong>OrcaSlicer</strong> 或 <strong>PrusaSlicer MMU</strong> 的原生多色
+    <code>.3mf</code> 文件——输出<strong>单闭合网格 + 逐三角面 <code>paint_color</code> 涂色属性</strong>，彻底替代易碎裂的多壳体拆分方案。
+    <br />
+    打开方式：<strong>Tools → General → PDBPrint</strong>，或在命令行运行 <code>pdbprint</code>。
+  </div>
+
+  <h2>真实多色 3D 打印成品示例</h2>
+  <table class="gallery">
+    <tr>
+      <td>
+        <img src="images/showcase-pocket.jpg" alt="内切酶口袋与抑制剂 (PDB: 6FS8)" />
+        <div class="caption"><strong>内切酶活性口袋 + 小分子配体 (6FS8)</strong><br />封闭蛋白表面嵌入多色球棍配体，细节清晰不粘连。</div>
+      </td>
+      <td>
+        <img src="images/showcase-antibody.jpg" alt="多亚基单抗 Y 型复合物实拍" />
+        <div class="caption"><strong>多亚基抗体复合物</strong><br />同源链自动复用同色槽，相邻亚基高对比度分离。</div>
+      </td>
+      <td>
+        <img src="images/showcase-molecule.jpg" alt="多色 CPK 小分子与离域 π 环" />
+        <div class="caption"><strong>多色 CPK 小分子 + 离域 π 环</strong><br />水密原子球、多级共价键与芳香环清晰过渡。</div>
+      </td>
+    </tr>
+  </table>
+
+  <h2>步骤 1 &amp; 2：耗材色卡与同源智能配色</h2>
+  <ul>
+    <li><strong>耗材方案管理</strong>：支持 2–15 色槽位自定义，可保存、另存、导入/导出 JSON 色卡方案。</li>
+    <li><strong>同源序列聚类 + 空间防撞</strong>：自动识别相同序列链复用色槽，同时确保 3D 接触的相邻亚基优先异色。</li>
+    <li><strong>二级结构 / AlphaFold pLDDT 分色</strong>：支持按 α螺旋 / β折叠 / Coil 环或 pLDDT 四档置信度上色，并支持整组或单链手动改色。</li>
+  </ul>
+
+  <h2>步骤 3：3D 打印结构构建与加固</h2>
+  <h3>融合表面 (Surface)</h3>
+  <ul>
+    <li>生成整体水密封闭分子表面（<code>surface enclose</code>）并将当前蛋白/配体颜色精确映射上去，消除内部碎孔。</li>
+  </ul>
+
+  <h3>科研飘带 (Cartoon Ribbon)</h3>
+  <ul>
+    <li>加厚椭圆片状飘带与圆截面 Coil 环，大幅提升悬垂与细丝打印强度。</li>
+    <li><strong>主链氢键加强筋</strong>：采用 ChimeraX 原生 Mills &amp; Dean 三维氢键几何算法（<code>find_hbonds</code>），在 α螺旋与/或 β折叠间生成实体加强棒；勾选「<em>叠加原生 N···O 氢键虚线</em>」可 1 对 1 核对虚线与实体棒位置（虚线不会混入导出的 3MF）。</li>
+    <li><strong>二硫键与 MST 自动桥接</strong>：实体化 CYS 二硫键并用最小生成树（MST）自动桥接浮空链或结合配体。</li>
+    <li><strong>清除小分子与清除加强筋</strong>：勾选「<em>清除小分子、离子与溶剂</em>」可一键仅留蛋白/核酸主链；点「<strong>清除加强筋</strong>」可随时清空所有辅助加强图层重新生成。</li>
+    <li><strong>AlphaFold 低置信度安全裁剪</strong>：自动识别并保护 X-射线晶体 B 因子结构，仅裁剪柔性低 pLDDT 尾端。</li>
+  </ul>
+
+  <h3>分子球棍 (Molecule)</h3>
+  <ul>
+    <li>生成水密 <strong>球棍</strong>、<strong>等粗棍状</strong> 或 <strong>VDW 空间填充</strong> 网格，支持独立氢原子缩放、双键/三键及凯库勒 vs. 离域大 π 键圆环切换。</li>
+  </ul>
+
+  <h3>磁吸与剖切 (Magnets &amp; Split)</h3>
+  <ul>
+    <li>自动检测多亚基接触面或沿 X/Y/Z 平面一刀剖切，生成带倒角公差的磁铁盲孔（优先 <code>manifold3d</code> 真布尔，零依赖自动兜底 Bambu <code>negative_part</code>）。</li>
+  </ul>
+
+  <h2>步骤 4：原生单网格 3MF 导出与 DFM 体检</h2>
+  <ul>
+    <li><strong>网格焊接与去内腔</strong>：自动焊接重复顶点、剔除封闭内部负体积空洞（避免隐形内部支撑），并按弦高平滑细分曲面。</li>
+    <li><strong>CIELAB 合并与色卡吸附</strong>：可限制最多导出色数，或按最小 ΔE 自动吸附到你的物理耗材色槽。</li>
+    <li><strong>26 向自动打印朝向</strong>：评估最少换色次数或最小悬空支撑面积。</li>
+    <li><strong>0.45 mm DFM 体检与打印用色分析</strong>：导出前检查尺寸、水密性、0.45 mm 连通打印体数及跨层换头权重。</li>
+    <li><strong>后台多线程 + 进度条</strong>：重计算与写压缩包全部在后台线程执行，界面实时显示进度百分比与耗时，可随时点「<strong>取消</strong>」。</li>
+  </ul>
+
+  <div class="note">
+    <strong>100% 本地离线运行 · MIT 开源</strong>：所有网格计算与 3MF 生成均在本地完成，不上传任何坐标。<br />
+    官网与浏览器本地 <code>.3mf</code> 体检：<a href="https://pdbprint.com">https://pdbprint.com</a> &nbsp;|&nbsp;
+    源码与 PyMOL / Blender 版本：<a href="https://github.com/feifei00/pdbprint">https://github.com/feifei00/pdbprint</a>
+  </div>
+</body>
+</html>

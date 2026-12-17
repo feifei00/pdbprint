@@ -192,6 +192,11 @@ class PDBPrintTool(ToolInstance):
     SESSION_ENDURING = False
     SESSION_SAVE = False
 
+    @property
+    def help(self):
+        """Return language-aware ChimeraX help URL for context menu and Help button."""
+        return "help:user/tools/pdbprint_zh.html" if self.lang == "zh" else "help:user/tools/pdbprint.html"
+
     def __init__(self, session, tool_name):
         super().__init__(session, tool_name)
         self.display_name = "PDBPrint"
@@ -270,8 +275,11 @@ class PDBPrintTool(ToolInstance):
         self.combo_lang.currentIndexChanged.connect(self._on_language_changed)
         self.btn_reset = QtWidgets.QPushButton()
         self.btn_reset.clicked.connect(self._reset_defaults)
+        self.btn_help = QtWidgets.QPushButton()
+        self.btn_help.clicked.connect(self._open_help)
         header_row.addWidget(self.lbl_lang)
         header_row.addWidget(self.combo_lang)
+        header_row.addWidget(self.btn_help)
         header_row.addWidget(self.btn_reset)
         root_layout.addLayout(header_row)
 
@@ -849,6 +857,7 @@ class PDBPrintTool(ToolInstance):
         self.lbl_header_title.setText(self._tr("header_title"))
         self.lbl_header_sub.setText(self._tr("header_sub"))
         self.lbl_lang.setText(self._tr("lang_label"))
+        self.btn_help.setText(self._tr("btn_help"))
         self.btn_reset.setText(self._tr("btn_reset"))
 
         self.box_preset.setTitle(self._tr("box_preset"))
@@ -1287,6 +1296,9 @@ class PDBPrintTool(ToolInstance):
         ):
             chk.toggled.connect(self._persist_current_state)
         self.edit_export_dir.editingFinished.connect(self._persist_current_state)
+
+    def _open_help(self):
+        run(self.session, f"help {self.help}", log=False)
 
     def _reset_defaults(self):
         cur_lang = self.lang
