@@ -2,6 +2,7 @@
 
 import os
 import random
+import sys
 import threading
 import time
 
@@ -18,8 +19,14 @@ except ImportError:
         except ImportError:
             from PySide6 import QtWidgets, QtCore, QtGui
 
+from . import PLUGIN_VERSION
 from .core.color_quant import analyze_color_cost, apply_color_quantization
-from .core.coloring import RESIDUE_STRATEGIES
+from .core.coloring import (
+    RESIDUE_STRATEGIES,
+    assign_homology_colors,
+    evaluate_coloring_diagnostics,
+    format_diagnostics_html,
+)
 from .core.export_3mf import export_parts_to_3mf
 from .core.i18n import I18N
 from .core.magnets import (
@@ -32,8 +39,10 @@ from .core.mesh_ops import analyze_printability, process_parts, scale_parts_to_m
 from .core.orientation import optimize_parts_orientation
 from .core.prefs import DEFAULT_UI_PREFS, load_palettes, load_ui_prefs, save_ui_prefs
 from .core.types import PartMesh
+from .core.update_check import fetch_latest_release, should_auto_check
 from .core.voxel_surface import build_fused_surface
 from .pymol_adapter import (
+    analyze_pymol_chains,
     apply_chain_colors,
     apply_residue_coloring_pymol,
     extract_atoms_for_fused_surface,
@@ -41,10 +50,36 @@ from .pymol_adapter import (
     fetch_pdb_structure,
     get_loaded_objects,
     hide_low_plddt_pymol,
-    smart_color_pymol,
 )
 
 _Signal = getattr(QtCore, "Signal", None) or QtCore.pyqtSignal
+
+
+def _pick_ui_font_family(lang):
+    """Return a single native OS font family name (avoiding Qt5 comma-list fallback to SimSun)."""
+    if sys.platform.startswith("win"):
+        return "Microsoft YaHei UI" if lang == "zh" else "Segoe UI"
+    if sys.platform == "darwin":
+        return "PingFang SC" if lang == "zh" else "Helvetica Neue"
+    return "Noto Sans CJK SC" if lang == "zh" else "Noto Sans"
+
+
+class _PyMolUpdateWorker(QtCore.QThread):
+    """Background worker fetching static update metadata for PyMOL-PDBPrint."""
+
+    checked = _Signal(object, bool)
+
+    def __init__(self, current_version, is_manual=False, parent=None):
+        super().__init__(parent)
+        self.current_version = current_version
+        self.is_manual = bool(is_manual)
+
+    def run(self):
+        info = fetch_latest_release(
+            host="pymol",
+            current_version=self.current_version,
+        )
+        self.checked.emit(info, self.is_manual)
 
 
 class _PyMolExportWorker(QtCore.QThread):
@@ -239,31 +274,128 @@ class PDBPrintPyMolDialog(QtWidgets.QDialog):
         self.chain_hex = {}
         self.groups = {}
         self.valid_chains = []
+        self._last_analysis = None
+        self._last_diag = None
+        self._last_stats_mode = "actual"
+        self._loading_ui = True
         self._worker = None
+        self._update_worker = None
+        self._pending_update_info = None
+        self._app_version = PLUGIN_VERSION
         self._job_start_ts = 0.0
         self._job_status_base = ""
         self._timer = QtCore.QTimer(self)
         self._timer.setInterval(200)
         self._timer.timeout.connect(self._tick_elapsed)
 
-        self.setMinimumWidth(680)
-        self.resize(740, 780)
+        self.setMinimumWidth(820)
+        self.setMinimumHeight(700)
+        self.resize(900, 860)
         self._build_ui()
+        self._apply_theme_font()
         self._apply_i18n()
         self._load_prefs_to_ui()
+        self._loading_ui = False
         self.refresh_objects()
+        QtCore.QTimer.singleShot(2000, self._maybe_auto_check_updates)
 
     def _tr(self):
         return I18N[self.lang]
 
+    def _apply_theme_font(self):
+        """Apply single-family anti-aliased QFont and point-based QSS matching Windows HiDPI."""
+        fam = _pick_ui_font_family(self.lang)
+        qfont = QtGui.QFont(fam, 10)
+        strat_enum = getattr(QtGui.QFont, "StyleStrategy", QtGui.QFont)
+        prefer_aa = getattr(strat_enum, "PreferAntialias", None)
+        if prefer_aa is not None:
+            qfont.setStyleStrategy(prefer_aa)
+        self.setFont(qfont)
+        self.setStyleSheet(
+            f"""
+            QDialog, QWidget {{
+                font-family: "{fam}";
+                font-size: 10pt;
+                color: #1E293B;
+            }}
+            QDialog {{
+                background: #F8FAFC;
+            }}
+            QGroupBox {{
+                font-family: "{fam}";
+                font-size: 10pt;
+                font-weight: bold;
+                color: #0F172A;
+                border: 1px solid #CBD5E1;
+                border-radius: 6px;
+                margin-top: 12px;
+                padding: 12px 10px 8px 10px;
+                background: #FFFFFF;
+            }}
+            QGroupBox::title {{
+                subcontrol-origin: margin;
+                left: 10px;
+                padding: 0 6px;
+            }}
+            QLabel, QCheckBox, QRadioButton {{
+                font-family: "{fam}";
+                font-size: 10pt;
+                color: #1E293B;
+                background: transparent;
+            }}
+            QComboBox, QLineEdit, QSpinBox, QDoubleSpinBox {{
+                font-family: "{fam}";
+                font-size: 10pt;
+                min-height: 28px;
+                padding: 2px 6px;
+            }}
+            QPushButton {{
+                font-family: "{fam}";
+                font-size: 10pt;
+                min-height: 30px;
+                padding: 4px 10px;
+                border-radius: 4px;
+            }}
+            """
+        )
+        self.lbl_header.setStyleSheet(
+            f'font-family: "{fam}"; font-size: 13pt; font-weight: bold; color: #0F172A;'
+        )
+        self.lbl_stats.setStyleSheet(
+            f'font-family: "{fam}"; background:#1E293B; color:#F8FAFC; padding:10px 12px; '
+            'border-radius:6px; font-size:10pt;'
+        )
+        self.txt_report.setStyleSheet(
+            f'font-family: "{fam}"; font-size: 9.5pt; background: #FFFFFF; border: 1px solid #CBD5E1; '
+            'border-radius: 5px; padding: 5px;'
+        )
+        self.lbl_status.setStyleSheet(f'font-family: "{fam}"; font-size: 9.5pt; color: #334155;')
+        self.update_banner.setStyleSheet(
+            "QFrame { background-color: #ECFDF5; border: 1px solid #34D399; border-radius: 6px; }"
+        )
+        self.lbl_update_msg.setStyleSheet(
+            f'font-family: "{fam}"; font-size: 9.5pt; font-weight: bold; color: #065F46; background: transparent; border: none;'
+        )
+        self.btn_upgrade_now.setStyleSheet(
+            f'font-family: "{fam}"; font-size: 9.5pt; font-weight: bold; background-color: #059669; '
+            "color: #FFFFFF; padding: 4px 10px; border-radius: 4px;"
+        )
+        self.btn_dismiss_update.setStyleSheet(
+            f'font-family: "{fam}"; font-size: 9.5pt; color: #047857; padding: 4px 8px;'
+        )
+        self.chk_auto_update.setStyleSheet(
+            f'font-family: "{fam}"; font-size: 9pt; color: #64748B; background: transparent;'
+        )
+
     def _build_ui(self):
         root = QtWidgets.QVBoxLayout(self)
+        root.setContentsMargins(12, 10, 12, 10)
         root.setSpacing(8)
 
         # Header
         top = QtWidgets.QHBoxLayout()
         self.lbl_header = QtWidgets.QLabel()
-        self.lbl_header.setStyleSheet("font-size: 16px; font-weight: bold;")
+        self.lbl_header.setStyleSheet("font-size: 17px; font-weight: bold; color: #0F172A;")
         top.addWidget(self.lbl_header)
         top.addStretch(1)
         self.lbl_lang = QtWidgets.QLabel()
@@ -271,27 +403,59 @@ class PDBPrintPyMolDialog(QtWidgets.QDialog):
         self.cmb_lang.addItem("中文", "zh")
         self.cmb_lang.addItem("English", "en")
         self.cmb_lang.currentIndexChanged.connect(self._on_lang_changed)
+        self.btn_check_update = QtWidgets.QPushButton()
+        self.btn_check_update.clicked.connect(lambda: self._start_update_check(manual=True))
         self.btn_reset = QtWidgets.QPushButton()
         self.btn_reset.clicked.connect(self._reset_defaults)
         top.addWidget(self.lbl_lang)
         top.addWidget(self.cmb_lang)
+        top.addWidget(self.btn_check_update)
         top.addWidget(self.btn_reset)
         root.addLayout(top)
+
+        self.update_banner = QtWidgets.QFrame()
+        ub_lay = QtWidgets.QHBoxLayout(self.update_banner)
+        ub_lay.setContentsMargins(10, 6, 10, 6)
+        self.lbl_update_msg = QtWidgets.QLabel()
+        self.lbl_update_msg.setWordWrap(True)
+        self.btn_upgrade_now = QtWidgets.QPushButton()
+        self.btn_upgrade_now.clicked.connect(self._on_upgrade_clicked)
+        self.btn_dismiss_update = QtWidgets.QPushButton()
+        self.btn_dismiss_update.setFlat(True)
+        self.btn_dismiss_update.clicked.connect(self._on_dismiss_update)
+        ub_lay.addWidget(self.lbl_update_msg, 1)
+        ub_lay.addWidget(self.btn_upgrade_now)
+        ub_lay.addWidget(self.btn_dismiss_update)
+        self.update_banner.hide()
+        root.addWidget(self.update_banner)
+
+        # Scrollable container for Steps 1–3 so nothing ever clips or squishes
+        scroll = QtWidgets.QScrollArea()
+        scroll.setWidgetResizable(True)
+        no_frame = getattr(QtWidgets.QFrame, "Shape", QtWidgets.QFrame).NoFrame
+        scroll.setFrameShape(no_frame)
+        body_w = QtWidgets.QWidget()
+        body_lay = QtWidgets.QVBoxLayout(body_w)
+        body_lay.setContentsMargins(2, 2, 6, 2)
+        body_lay.setSpacing(10)
+        scroll.setWidget(body_w)
+        root.addWidget(scroll, 1)
 
         # Step 1: Object + Palette + Coloring
         self.grp_step1 = QtWidgets.QGroupBox()
         s1_lay = QtWidgets.QVBoxLayout(self.grp_step1)
+        s1_lay.setSpacing(7)
 
         obj_row = QtWidgets.QHBoxLayout()
         self.lbl_obj = QtWidgets.QLabel()
         self.cmb_obj = QtWidgets.QComboBox()
         self.cmb_obj.setEditable(True)
-        self.cmb_obj.setMinimumWidth(140)
+        self.cmb_obj.setMinimumWidth(160)
         self.btn_refresh_obj = QtWidgets.QPushButton("↻")
-        self.btn_refresh_obj.setMaximumWidth(32)
+        self.btn_refresh_obj.setFixedWidth(34)
         self.btn_refresh_obj.clicked.connect(self.refresh_objects)
         self.txt_fetch = QtWidgets.QLineEdit()
-        self.txt_fetch.setMaximumWidth(150)
+        self.txt_fetch.setMaximumWidth(170)
         self.btn_fetch = QtWidgets.QPushButton()
         self.btn_fetch.clicked.connect(self._fetch_pdb)
         obj_row.addWidget(self.lbl_obj)
@@ -308,15 +472,18 @@ class PDBPrintPyMolDialog(QtWidgets.QDialog):
         self.lbl_color_cnt = QtWidgets.QLabel()
         self.spn_color_cnt = QtWidgets.QSpinBox()
         self.spn_color_cnt.setRange(2, 15)
-        self.spn_color_cnt.valueChanged.connect(self._refresh_swatches)
+        self.spn_color_cnt.valueChanged.connect(self._on_color_cnt_changed)
         pal_row.addWidget(self.lbl_scheme)
         pal_row.addWidget(self.cmb_palette, 1)
         pal_row.addWidget(self.lbl_color_cnt)
         pal_row.addWidget(self.spn_color_cnt)
         s1_lay.addLayout(pal_row)
 
-        self.swatch_row = QtWidgets.QHBoxLayout()
-        s1_lay.addLayout(self.swatch_row)
+        swatch_host = QtWidgets.QWidget()
+        self.swatch_grid = QtWidgets.QGridLayout(swatch_host)
+        self.swatch_grid.setContentsMargins(0, 2, 0, 2)
+        self.swatch_grid.setSpacing(6)
+        s1_lay.addWidget(swatch_host)
         self.swatch_btns = []
 
         strat_row = QtWidgets.QHBoxLayout()
@@ -331,8 +498,11 @@ class PDBPrintPyMolDialog(QtWidgets.QDialog):
             "plddt_confidence",
         ):
             self.cmb_strat.addItem(key, key)
+        self.cmb_strat.currentIndexChanged.connect(self._preview_cached_coloring)
         self.btn_apply_col = QtWidgets.QPushButton()
-        self.btn_apply_col.setStyleSheet("font-weight: bold;")
+        self.btn_apply_col.setStyleSheet(
+            "background:#0F766E; color:white; font-weight:bold; padding:5px 14px;"
+        )
         self.btn_apply_col.clicked.connect(self._apply_coloring)
         self.btn_shuffle = QtWidgets.QPushButton()
         self.btn_shuffle.clicked.connect(self._shuffle_coloring)
@@ -344,13 +514,16 @@ class PDBPrintPyMolDialog(QtWidgets.QDialog):
 
         self.lbl_stats = QtWidgets.QLabel()
         self.lbl_stats.setWordWrap(True)
-        self.lbl_stats.setStyleSheet("color: #475569; font-size: 11px;")
+        self.lbl_stats.setStyleSheet(
+            "background:#1E293B; color:#E2E8F0; padding:8px 10px; border-radius:6px; font-size:12px;"
+        )
         s1_lay.addWidget(self.lbl_stats)
-        root.addWidget(self.grp_step1)
+        body_lay.addWidget(self.grp_step1)
 
         # Step 2: Geometry Source
         self.grp_step2 = QtWidgets.QGroupBox()
         s2_lay = QtWidgets.QVBoxLayout(self.grp_step2)
+        s2_lay.setSpacing(6)
 
         self.rad_fused = QtWidgets.QRadioButton()
         self.rad_wrl = QtWidgets.QRadioButton()
@@ -358,6 +531,7 @@ class PDBPrintPyMolDialog(QtWidgets.QDialog):
         s2_lay.addWidget(self.rad_fused)
 
         vox_row = QtWidgets.QHBoxLayout()
+        vox_row.addSpacing(20)
         self.lbl_grid = QtWidgets.QLabel()
         self.spn_grid = QtWidgets.QDoubleSpinBox()
         self.spn_grid.setRange(0.25, 3.0)
@@ -379,6 +553,7 @@ class PDBPrintPyMolDialog(QtWidgets.QDialog):
         s2_lay.addLayout(vox_row)
 
         plddt_row = QtWidgets.QHBoxLayout()
+        plddt_row.addSpacing(20)
         self.chk_plddt = QtWidgets.QCheckBox()
         self.spn_plddt = QtWidgets.QDoubleSpinBox()
         self.spn_plddt.setRange(10.0, 95.0)
@@ -389,11 +564,12 @@ class PDBPrintPyMolDialog(QtWidgets.QDialog):
         s2_lay.addLayout(plddt_row)
 
         s2_lay.addWidget(self.rad_wrl)
-        root.addWidget(self.grp_step2)
+        body_lay.addWidget(self.grp_step2)
 
         # Step 3: Print Export, Magnets & Inspection
         self.grp_step3 = QtWidgets.QGroupBox()
         s3_lay = QtWidgets.QVBoxLayout(self.grp_step3)
+        s3_lay.setSpacing(6)
 
         size_row = QtWidgets.QHBoxLayout()
         self.rad_edge = QtWidgets.QRadioButton()
@@ -423,54 +599,67 @@ class PDBPrintPyMolDialog(QtWidgets.QDialog):
         mesh_row.addStretch(1)
         s3_lay.addLayout(mesh_row)
 
-        col_row = QtWidgets.QHBoxLayout()
+        col_row1 = QtWidgets.QHBoxLayout()
         self.chk_colors = QtWidgets.QCheckBox()
         self.chk_merge = QtWidgets.QCheckBox()
         self.spn_merge = QtWidgets.QSpinBox()
         self.spn_merge.setRange(2, 15)
-        self.chk_snap = QtWidgets.QCheckBox()
-        col_row.addWidget(self.chk_colors)
-        col_row.addWidget(self.chk_merge)
-        col_row.addWidget(self.spn_merge)
-        col_row.addWidget(self.chk_snap)
-        col_row.addStretch(1)
-        s3_lay.addLayout(col_row)
+        col_row1.addWidget(self.chk_colors)
+        col_row1.addWidget(self.chk_merge)
+        col_row1.addWidget(self.spn_merge)
+        col_row1.addStretch(1)
+        s3_lay.addLayout(col_row1)
 
-        mag_row = QtWidgets.QHBoxLayout()
+        col_row2 = QtWidgets.QHBoxLayout()
+        col_row2.addSpacing(20)
+        self.chk_snap = QtWidgets.QCheckBox()
+        col_row2.addWidget(self.chk_snap)
+        col_row2.addStretch(1)
+        s3_lay.addLayout(col_row2)
+
+        mag_row1 = QtWidgets.QHBoxLayout()
         self.chk_magnet = QtWidgets.QCheckBox()
+        mag_row1.addWidget(self.chk_magnet)
+        mag_row1.addStretch(1)
+        s3_lay.addLayout(mag_row1)
+
+        mag_row2 = QtWidgets.QHBoxLayout()
         self.chk_split = QtWidgets.QCheckBox()
         self.cmb_split_axis = QtWidgets.QComboBox()
         self.cmb_split_axis.addItems(["X", "Y", "Z"])
         self.spn_mag_d = QtWidgets.QDoubleSpinBox()
         self.spn_mag_d.setRange(2.0, 12.0)
-        self.spn_mag_d.setPrefix("Ø")
-        mag_row.addWidget(self.chk_magnet)
-        mag_row.addWidget(self.chk_split)
-        mag_row.addWidget(self.cmb_split_axis)
-        mag_row.addWidget(self.spn_mag_d)
-        mag_row.addStretch(1)
-        s3_lay.addLayout(mag_row)
+        self.spn_mag_d.setPrefix("Ø ")
+        self.spn_mag_d.setSuffix(" mm")
+        mag_row2.addWidget(self.chk_split)
+        mag_row2.addWidget(self.cmb_split_axis)
+        mag_row2.addWidget(self.spn_mag_d)
+        mag_row2.addStretch(1)
+        s3_lay.addLayout(mag_row2)
 
-        opt_row = QtWidgets.QHBoxLayout()
+        opt_grid = QtWidgets.QGridLayout()
+        opt_grid.setSpacing(6)
         self.lbl_parts = QtWidgets.QLabel()
         self.cmb_parts = QtWidgets.QComboBox()
         self.cmb_parts.addItem("single", "single")
         self.cmb_parts.addItem("per_chain", "per_chain")
-        self.lbl_slicer = QtWidgets.QLabel()
-        self.cmb_slicer = QtWidgets.QComboBox()
-        for sk in ("bambu", "prusa", "standard"):
-            self.cmb_slicer.addItem(sk, sk)
         self.lbl_orient = QtWidgets.QLabel()
         self.cmb_orient = QtWidgets.QComboBox()
         for ok in ("off", "min_toolchanges", "min_support"):
             self.cmb_orient.addItem(ok, ok)
-        opt_row.addWidget(self.lbl_parts)
-        opt_row.addWidget(self.cmb_parts)
-        opt_row.addWidget(self.lbl_slicer)
-        opt_row.addWidget(self.cmb_slicer, 1)
-        opt_row.addWidget(self.lbl_orient)
-        opt_row.addWidget(self.cmb_orient)
-        s3_lay.addLayout(opt_row)
+        self.lbl_slicer = QtWidgets.QLabel()
+        self.cmb_slicer = QtWidgets.QComboBox()
+        for sk in ("bambu", "prusa", "standard"):
+            self.cmb_slicer.addItem(sk, sk)
+        opt_grid.addWidget(self.lbl_parts, 0, 0)
+        opt_grid.addWidget(self.cmb_parts, 0, 1)
+        opt_grid.addWidget(self.lbl_orient, 0, 2)
+        opt_grid.addWidget(self.cmb_orient, 0, 3)
+        opt_grid.addWidget(self.lbl_slicer, 1, 0)
+        opt_grid.addWidget(self.cmb_slicer, 1, 1, 1, 3)
+        opt_grid.setColumnStretch(1, 1)
+        opt_grid.setColumnStretch(3, 1)
+        s3_lay.addLayout(opt_grid)
 
         dir_row = QtWidgets.QHBoxLayout()
         self.lbl_dir = QtWidgets.QLabel()
@@ -486,33 +675,47 @@ class PDBPrintPyMolDialog(QtWidgets.QDialog):
 
         btn_row = QtWidgets.QHBoxLayout()
         self.btn_inspect = QtWidgets.QPushButton()
+        self.btn_inspect.setMinimumHeight(34)
         self.btn_inspect.clicked.connect(self._inspect_mesh)
         self.btn_export = QtWidgets.QPushButton()
-        self.btn_export.setStyleSheet("background-color: #10B981; color: white; font-weight: bold; padding: 6px 12px;")
+        self.btn_export.setMinimumHeight(34)
+        self.btn_export.setStyleSheet(
+            "background-color: #059669; color: white; font-weight: bold; padding: 6px 14px; border-radius: 5px;"
+        )
         self.btn_export.clicked.connect(self._export_3mf)
         self.btn_one_click = QtWidgets.QPushButton()
-        self.btn_one_click.setStyleSheet("background-color: #0EA5E9; color: white; font-weight: bold; padding: 6px 12px;")
+        self.btn_one_click.setMinimumHeight(34)
+        self.btn_one_click.setStyleSheet(
+            "background-color: #0284C7; color: white; font-weight: bold; padding: 6px 14px; border-radius: 5px;"
+        )
         self.btn_one_click.clicked.connect(self._one_click_workflow)
-        btn_row.addWidget(self.btn_inspect)
-        btn_row.addWidget(self.btn_export)
-        btn_row.addWidget(self.btn_one_click)
+        btn_row.addWidget(self.btn_inspect, 1)
+        btn_row.addWidget(self.btn_export, 1)
+        btn_row.addWidget(self.btn_one_click, 1)
         s3_lay.addLayout(btn_row)
 
         self.btn_cloud = QtWidgets.QPushButton()
-        self.btn_cloud.setStyleSheet("background-color: #6366F1; color: white; font-weight: bold; padding: 6px;")
+        self.btn_cloud.setMinimumHeight(32)
+        self.btn_cloud.setStyleSheet(
+            "background-color: #4F46E5; color: white; font-weight: bold; padding: 6px; border-radius: 5px;"
+        )
         self.btn_cloud.clicked.connect(self._open_pdbprint_cloud)
         s3_lay.addWidget(self.btn_cloud)
-        root.addWidget(self.grp_step3)
+        body_lay.addWidget(self.grp_step3)
 
-        # Log / Inspection report box (compact)
+        # Log / Inspection report box (compact & readable)
         self.txt_report = QtWidgets.QTextBrowser()
-        self.txt_report.setMaximumHeight(140)
+        self.txt_report.setMaximumHeight(110)
+        self.txt_report.setStyleSheet(
+            "font-size: 12px; background: #FFFFFF; border: 1px solid #CBD5E1; border-radius: 5px; padding: 4px;"
+        )
         root.addWidget(self.txt_report)
 
         # Bottom Progress + Cancel bar
         prog_row = QtWidgets.QHBoxLayout()
         self.lbl_status = QtWidgets.QLabel()
         self.lbl_status.setWordWrap(True)
+        self.lbl_status.setStyleSheet("font-size: 12px; color: #334155;")
         self.progress_bar = QtWidgets.QProgressBar()
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
@@ -521,9 +724,12 @@ class PDBPrintPyMolDialog(QtWidgets.QDialog):
         self.btn_cancel = QtWidgets.QPushButton()
         self.btn_cancel.setVisible(False)
         self.btn_cancel.clicked.connect(self._cancel_worker)
+        self.chk_auto_update = QtWidgets.QCheckBox()
+        self.chk_auto_update.toggled.connect(self._on_auto_update_toggled)
         prog_row.addWidget(self.lbl_status, 1)
         prog_row.addWidget(self.progress_bar)
         prog_row.addWidget(self.btn_cancel)
+        prog_row.addWidget(self.chk_auto_update)
         root.addLayout(prog_row)
 
     def _populate_palette_combo(self, selected_name=None):
@@ -546,19 +752,32 @@ class PDBPrintPyMolDialog(QtWidgets.QDialog):
                 pal.append(fallback[len(pal) % len(fallback)])
         return pal[:cnt]
 
+    def _on_color_cnt_changed(self):
+        self._refresh_swatches()
+        self._preview_cached_coloring()
+
     def _refresh_swatches(self):
-        while self.swatch_row.count():
-            item = self.swatch_row.takeAt(0)
+        while self.swatch_grid.count():
+            item = self.swatch_grid.takeAt(0)
             w = item.widget()
             if w is not None:
                 w.deleteLater()
         self.swatch_btns.clear()
         colors = self._active_palette_colors()
+        cols = 5 if len(colors) <= 10 else 8
+        fam = _pick_ui_font_family(self.lang)
         for idx, hx in enumerate(colors):
-            btn = QtWidgets.QPushButton(hx)
-            btn.setStyleSheet(f"background-color: {hx}; color: #111; font-size: 10px; padding: 3px;")
+            c = QtGui.QColor(hx)
+            lum = 0.299 * c.red() + 0.587 * c.green() + 0.114 * c.blue()
+            fg = "#111111" if lum > 140 else "#FFFFFF"
+            btn = QtWidgets.QPushButton(f"{idx + 1} · {hx}")
+            btn.setMinimumHeight(32)
+            btn.setStyleSheet(
+                f'font-family: "{fam}"; background-color: {hx}; color: {fg}; font-size: 9pt; '
+                "font-weight: bold; padding: 3px 6px; border: 1px solid #475569; border-radius: 4px;"
+            )
             btn.clicked.connect(lambda _=False, i=idx: self._pick_slot_color(i))
-            self.swatch_row.addWidget(btn)
+            self.swatch_grid.addWidget(btn, idx // cols, idx % cols)
             self.swatch_btns.append(btn)
 
     def _pick_slot_color(self, slot_idx):
@@ -572,14 +791,18 @@ class PDBPrintPyMolDialog(QtWidgets.QDialog):
             colors[slot_idx] = picked.name().upper()
             self.palettes[name] = colors
             self._refresh_swatches()
+            self._preview_cached_coloring()
 
     def _on_palette_changed(self):
         self._refresh_swatches()
+        self._preview_cached_coloring()
 
     def _on_lang_changed(self):
         self.lang = self.cmb_lang.currentData() or "zh"
         self.prefs["lang"] = self.lang
         save_ui_prefs(self.prefs)
+        self._apply_theme_font()
+        self._refresh_swatches()
         self._apply_i18n()
 
     def _apply_i18n(self):
@@ -587,7 +810,13 @@ class PDBPrintPyMolDialog(QtWidgets.QDialog):
         self.setWindowTitle(tr["pymol_title"])
         self.lbl_header.setText(tr["header_title"])
         self.lbl_lang.setText(tr["lang_label"])
+        self.btn_check_update.setText(tr["btn_check_update"])
         self.btn_reset.setText(tr["btn_reset"])
+        self.chk_auto_update.setText(tr["chk_auto_update"])
+        self.btn_upgrade_now.setText(tr["btn_upgrade_now"])
+        self.btn_dismiss_update.setText(tr["btn_dismiss_update"])
+        if self._pending_update_info:
+            self._refresh_update_banner_text()
 
         self.grp_step1.setTitle(tr["box_strat"])
         self.lbl_obj.setText(tr["pymol_obj_selector"])
@@ -604,11 +833,15 @@ class PDBPrintPyMolDialog(QtWidgets.QDialog):
             "secondary_structure",
             "plddt_confidence",
         ]
+        self.cmb_strat.blockSignals(True)
         for i, k in enumerate(strat_keys):
             self.cmb_strat.setItemText(i, tr[f"strat_{k}"])
+        self.cmb_strat.blockSignals(False)
         self.btn_apply_col.setText(tr["btn_apply_color"])
         self.btn_shuffle.setText(tr["btn_shuffle"])
-        if not self.chain_hex:
+        if self._last_diag is not None and self.chain_hex:
+            self._render_stats_card(self.chain_hex, self._last_diag, mode=self._last_stats_mode)
+        elif not self.chain_hex:
             self.lbl_stats.setText(tr["stats_empty"])
 
         self.grp_step2.setTitle(tr["pymol_mode_label"])
@@ -619,7 +852,7 @@ class PDBPrintPyMolDialog(QtWidgets.QDialog):
         self.lbl_smooth_it.setText(tr["pymol_smooth_iters"])
         self.chk_plddt.setText(tr["pymol_plddt_trim"])
 
-        self.grp_step3.setTitle(tr["box_export"])
+        self.grp_step3.setTitle(tr["pymol_box_export"])
         self.rad_edge.setText(tr["radio_longest_edge"])
         self.rad_scale.setText(tr["radio_scale"])
         self.chk_smooth.setText(tr["chk_smooth"])
@@ -693,6 +926,9 @@ class PDBPrintPyMolDialog(QtWidgets.QDialog):
         self.spn_mag_d.setValue(float(p.get("magnet_diam_mm", 4.0)))
         self.txt_dir.setText(p.get("export_dir", os.path.expanduser("~/Desktop")))
         self.chk_dfm.setChecked(bool(p.get("export_check", True)))
+        self.chk_auto_update.blockSignals(True)
+        self.chk_auto_update.setChecked(bool(p.get("auto_check_updates", True)))
+        self.chk_auto_update.blockSignals(False)
 
     def _save_ui_to_prefs(self):
         self.prefs.update({
@@ -723,6 +959,7 @@ class PDBPrintPyMolDialog(QtWidgets.QDialog):
             "export_slicer": self.cmb_slicer.currentData(),
             "export_auto_orient": self.cmb_orient.currentData(),
             "export_check": bool(self.chk_dfm.isChecked()),
+            "auto_check_updates": bool(self.chk_auto_update.isChecked()),
         })
         save_ui_prefs(self.prefs)
 
@@ -762,6 +999,24 @@ class PDBPrintPyMolDialog(QtWidgets.QDialog):
         except Exception as exc:
             QtWidgets.QMessageBox.warning(self, self._tr()["warn_title"], str(exc))
 
+    def _render_stats_card(self, chain_hex, diag, mode="actual"):
+        self.lbl_stats.setText(format_diagnostics_html(diag, chain_hex, self._tr(), mode=mode))
+
+    def _preview_cached_coloring(self):
+        if self._loading_ui or self._last_analysis is None:
+            return
+        strat = self.cmb_strat.currentData()
+        if strat in RESIDUE_STRATEGIES:
+            self.lbl_stats.setText(self._tr()["stats_empty"])
+            return
+        pal = self._active_palette_colors()
+        ch_hex, _ = assign_homology_colors(self._last_analysis, pal, strategy=strat)
+        diag = evaluate_coloring_diagnostics(self._last_analysis, ch_hex, len(pal), strategy=strat)
+        self.chain_hex = ch_hex
+        self._last_diag = diag
+        self._last_stats_mode = "preview"
+        self._render_stats_card(ch_hex, diag, mode="preview")
+
     def _apply_coloring(self, shuffle_seed=None):
         tr = self._tr()
         sel = self._current_selection()
@@ -770,6 +1025,8 @@ class PDBPrintPyMolDialog(QtWidgets.QDialog):
         self._save_ui_to_prefs()
 
         if strat in RESIDUE_STRATEGIES:
+            self._last_analysis = None
+            self._last_diag = None
             counts = apply_residue_coloring_pymol(sel, pal, strategy=strat, cmd_override=self.cmd_proxy)
             total_res = sum(counts.values())
             msg = tr["status_res_colored"].format(strat=strat, n_res=total_res, n_colors=len(counts))
@@ -777,25 +1034,31 @@ class PDBPrintPyMolDialog(QtWidgets.QDialog):
             self.lbl_status.setText(msg)
             return True
 
-        chain_hex, (valid_chains, groups) = smart_color_pymol(
+        analysis = analyze_pymol_chains(
             selection=sel,
-            palette_colors=pal,
-            strategy=strat,
             contact_dist=float(self.prefs.get("contact_dist", 7.0)),
-            shuffle_seed=shuffle_seed,
             cmd_override=self.cmd_proxy,
+        )
+        chain_hex, (valid_chains, groups) = assign_homology_colors(
+            analysis,
+            pal,
+            strategy=strat,
+            shuffle_seed=shuffle_seed,
         )
         if not chain_hex:
             QtWidgets.QMessageBox.warning(self, tr["warn_title"], tr["warn_no_chains"])
             return False
+        apply_chain_colors(sel, chain_hex, cmd_override=self.cmd_proxy)
+        diag = evaluate_coloring_diagnostics(analysis, chain_hex, len(pal), strategy=strat)
+
+        self._last_analysis = analysis
+        self._last_diag = diag
+        self._last_stats_mode = "actual"
         self.chain_hex = chain_hex
         self.valid_chains = valid_chains
         self.groups = groups
-        used_cols = len(set(chain_hex.values()))
-        detail = ", ".join(f"{cid}:{hx}" for cid, hx in list(chain_hex.items())[:8])
-        self.lbl_stats.setText(tr["stats_fmt"].format(
-            prefix=tr["stats_actual"], n_used=used_cols, max_slots=len(pal), detail=detail
-        ))
+        self._render_stats_card(chain_hex, diag, mode="actual")
+        used_cols = diag["n_used"]
         self.lbl_status.setText(tr["status_colored"].format(
             used=used_cols, n_groups=len(groups), n_chains=len(chain_hex)
         ))
@@ -988,9 +1251,86 @@ class PDBPrintPyMolDialog(QtWidgets.QDialog):
         self._apply_coloring()
         self._export_3mf()
 
+    def _on_auto_update_toggled(self, checked):
+        if self._loading_ui:
+            return
+        self.prefs["auto_check_updates"] = bool(checked)
+        save_ui_prefs(self.prefs)
+
+    def _maybe_auto_check_updates(self):
+        if should_auto_check(self.prefs):
+            self._start_update_check(manual=False)
+
+    def _start_update_check(self, manual=False):
+        if self._update_worker is not None and self._update_worker.isRunning():
+            return
+        if manual:
+            self.lbl_status.setText(self._tr()["status_checking_update"])
+        w = _PyMolUpdateWorker(
+            self._app_version,
+            is_manual=bool(manual),
+            parent=self,
+        )
+        w.checked.connect(self._on_update_checked)
+        w.finished.connect(lambda: setattr(self, "_update_worker", None))
+        self._update_worker = w
+        w.start()
+
+    def _refresh_update_banner_text(self):
+        info = self._pending_update_info
+        if not info:
+            return
+        note = info.get("notes_zh") if self.lang == "zh" else info.get("notes_en")
+        if not note:
+            note = info.get("notes_en") or info.get("notes_zh") or ""
+        notes_part = f" — {note}" if note else ""
+        self.lbl_update_msg.setText(
+            self._tr()["update_banner_fmt"].format(
+                ver=info.get("latest_version", ""),
+                cur=info.get("current_version", self._app_version),
+                notes=notes_part,
+            )
+        )
+
+    def _on_update_checked(self, info, is_manual):
+        tr = self._tr()
+        if info is None:
+            if is_manual:
+                self.lbl_status.setText(tr["status_update_check_fail"])
+            return
+        self.prefs["last_update_check_ts"] = time.time()
+        save_ui_prefs(self.prefs)
+        if info.get("has_update"):
+            latest_ver = str(info.get("latest_version") or "")
+            if is_manual or self.prefs.get("dismissed_update_version") != latest_ver:
+                self._pending_update_info = info
+                self._refresh_update_banner_text()
+                self.update_banner.show()
+        else:
+            self._pending_update_info = None
+            self.update_banner.hide()
+            if is_manual:
+                self.lbl_status.setText(tr["status_up_to_date"].format(cur=self._app_version))
+
+    def _on_upgrade_clicked(self):
+        info = self._pending_update_info or {}
+        target = info.get("download_url") or info.get("url") or "https://github.com/feifei00/pdbprint/releases/latest"
+        QtGui.QDesktopServices.openUrl(QtCore.QUrl(str(target)))
+        self.lbl_status.setText(self._tr()["status_upgrade_pymol_opened"])
+
+    def _on_dismiss_update(self):
+        info = self._pending_update_info or {}
+        latest_ver = str(info.get("latest_version") or "")
+        self.update_banner.hide()
+        if latest_ver:
+            self.prefs["dismissed_update_version"] = latest_ver
+            save_ui_prefs(self.prefs)
+
     def closeEvent(self, event):
         if self._is_busy():
             self._worker.request_cancel()
             self._worker.wait(2000)
+        if self._update_worker is not None and self._update_worker.isRunning():
+            self._update_worker.wait(1500)
         self._timer.stop()
         super().closeEvent(event)

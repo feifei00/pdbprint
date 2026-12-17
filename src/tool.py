@@ -1,5 +1,6 @@
 """ChimeraX ToolInstance UI for PDBPrint Multi-Color 3D Print Studio (Native 3MF Engine)."""
 
+import importlib.metadata
 import json
 import os
 import random
@@ -25,9 +26,16 @@ from .coloring import (
     RESIDUE_STRATEGIES,
     analyze_structure_chains,
     apply_residue_coloring,
+    evaluate_coloring_diagnostics,
+    format_diagnostics_html,
     smart_color_chains,
 )
-from .cx_surface import compute_ses_surface_staged, project_atom_colors_to_vertices
+from .cx_surface import (
+    compute_auto_grid_spacing,
+    compute_gaussian_surface_staged,
+    compute_ses_surface_staged,
+    project_atom_colors_to_vertices,
+)
 from .i18n import I18N
 from .magnets import (
     MagnetSpec,
@@ -49,8 +57,35 @@ from .prefs import (
     save_palettes,
     save_ui_prefs,
 )
+from .update_check import fetch_latest_release, should_auto_check
 
 _Signal = getattr(QtCore, "Signal", None) or QtCore.pyqtSignal
+
+
+def _get_installed_cx_version():
+    """Return installed ChimeraX-PDBPrint bundle version with safe fallback."""
+    try:
+        return importlib.metadata.version("ChimeraX-PDBPrint")
+    except Exception:
+        return "0.6.5"
+
+
+class _UpdateCheckWorker(QtCore.QThread):
+    """Non-blocking background worker fetching static update metadata."""
+
+    checked = _Signal(object, bool)
+
+    def __init__(self, current_version, is_manual=False, parent=None):
+        super().__init__(parent)
+        self.current_version = current_version
+        self.is_manual = bool(is_manual)
+
+    def run(self):
+        info = fetch_latest_release(
+            host="chimerax",
+            current_version=self.current_version,
+        )
+        self.checked.emit(info, self.is_manual)
 
 
 class _ExportWorker(QtCore.QThread):
@@ -189,14 +224,26 @@ class _ExportWorker(QtCore.QThread):
 
 
 class _FuseSurfaceWorker(QtCore.QThread):
-    """Background worker running ChimeraX C++ SES surface + multi-threaded cKDTree color projection off the GUI thread."""
+    """Background worker running ChimeraX C++ Gaussian/SES surface + multi-threaded cKDTree color projection off the GUI thread."""
 
     progress = _Signal(int, str)
     finished_ok = _Signal(dict)
     cancelled = _Signal()
     failed = _Signal(str)
 
-    def __init__(self, struct_obj, xyz, radii, atom_rgba, probe, grid, zone_dist, parent=None):
+    def __init__(
+        self,
+        struct_obj,
+        xyz,
+        radii,
+        atom_rgba,
+        probe,
+        grid,
+        zone_dist,
+        engine="gaussian",
+        gauss_res=3.0,
+        parent=None,
+    ):
         super().__init__(parent)
         self.struct_obj = struct_obj
         self.xyz = xyz
@@ -205,6 +252,8 @@ class _FuseSurfaceWorker(QtCore.QThread):
         self.probe = probe
         self.grid = grid
         self.zone_dist = zone_dist
+        self.engine = engine
+        self.gauss_res = gauss_res
         self.cancel_event = threading.Event()
 
     def cancel(self):
@@ -212,14 +261,23 @@ class _FuseSurfaceWorker(QtCore.QThread):
 
     def run(self):
         try:
-            va, na, ta, used_grid = compute_ses_surface_staged(
-                self.xyz,
-                self.radii,
-                probe_radius=self.probe,
-                grid_spacing=self.grid,
-                progress_cb=self.progress.emit,
-                cancel_event=self.cancel_event,
-            )
+            if self.engine == "gaussian":
+                va, na, ta, used_grid = compute_gaussian_surface_staged(
+                    self.xyz,
+                    resolution=self.gauss_res,
+                    grid_spacing=self.grid,
+                    progress_cb=self.progress.emit,
+                    cancel_event=self.cancel_event,
+                )
+            else:
+                va, na, ta, used_grid = compute_ses_surface_staged(
+                    self.xyz,
+                    self.radii,
+                    probe_radius=self.probe,
+                    grid_spacing=self.grid,
+                    progress_cb=self.progress.emit,
+                    cancel_event=self.cancel_event,
+                )
             if self.cancel_event.is_set():
                 raise InterruptedError("Operation cancelled")
 
@@ -276,6 +334,9 @@ class PDBPrintTool(ToolInstance):
         self._loading_prefs = True
         self._worker = None
         self._fuse_worker = None
+        self._update_worker = None
+        self._pending_update_info = None
+        self._app_version = _get_installed_cx_version()
         self._pending_export_path = None
         self._task_t0 = 0.0
 
@@ -290,12 +351,15 @@ class PDBPrintTool(ToolInstance):
         self._connect_persistence_signals()
         self._loading_prefs = False
         self.tool_window.manage(None)
+        QtCore.QTimer.singleShot(2000, self._maybe_auto_check_updates)
 
     def delete(self):
         for w in (self._worker, self._fuse_worker):
             if w is not None and w.isRunning():
                 w.cancel()
                 w.wait(3000)
+        if self._update_worker is not None and self._update_worker.isRunning():
+            self._update_worker.wait(1500)
         try:
             self._elapsed_timer.stop()
         except Exception:
@@ -336,13 +400,40 @@ class PDBPrintTool(ToolInstance):
         self.combo_lang.currentIndexChanged.connect(self._on_language_changed)
         self.btn_reset = QtWidgets.QPushButton()
         self.btn_reset.clicked.connect(self._reset_defaults)
+        self.btn_check_update = QtWidgets.QPushButton()
+        self.btn_check_update.clicked.connect(lambda: self._start_update_check(manual=True))
         self.btn_help = QtWidgets.QPushButton()
         self.btn_help.clicked.connect(self._open_help)
         header_row.addWidget(self.lbl_lang)
         header_row.addWidget(self.combo_lang)
+        header_row.addWidget(self.btn_check_update)
         header_row.addWidget(self.btn_help)
         header_row.addWidget(self.btn_reset)
         root_layout.addLayout(header_row)
+
+        self.update_banner = QtWidgets.QFrame()
+        self.update_banner.setStyleSheet(
+            "QFrame { background-color:#ECFDF5; border:1px solid #34D399; border-radius:6px; }"
+        )
+        ub_lay = QtWidgets.QHBoxLayout(self.update_banner)
+        ub_lay.setContentsMargins(10, 6, 10, 6)
+        self.lbl_update_msg = QtWidgets.QLabel()
+        self.lbl_update_msg.setWordWrap(True)
+        self.lbl_update_msg.setStyleSheet("color:#065F46; font-weight:bold; border:none;")
+        self.btn_upgrade_now = QtWidgets.QPushButton()
+        self.btn_upgrade_now.setStyleSheet(
+            "background-color:#059669; color:white; font-weight:bold; padding:4px 10px; border-radius:4px;"
+        )
+        self.btn_upgrade_now.clicked.connect(self._on_upgrade_clicked)
+        self.btn_dismiss_update = QtWidgets.QPushButton()
+        self.btn_dismiss_update.setFlat(True)
+        self.btn_dismiss_update.setStyleSheet("color:#047857; padding:4px 8px;")
+        self.btn_dismiss_update.clicked.connect(self._on_dismiss_update)
+        ub_lay.addWidget(self.lbl_update_msg, 1)
+        ub_lay.addWidget(self.btn_upgrade_now)
+        ub_lay.addWidget(self.btn_dismiss_update)
+        self.update_banner.hide()
+        root_layout.addWidget(self.update_banner)
 
         cols_layout = QtWidgets.QHBoxLayout()
         left_col = QtWidgets.QVBoxLayout()
@@ -429,7 +520,7 @@ class PDBPrintTool(ToolInstance):
         self.lbl_color_stats = QtWidgets.QLabel()
         self.lbl_color_stats.setWordWrap(True)
         self.lbl_color_stats.setStyleSheet(
-            "background:#1E293B; color:#38BDF8; padding:6px 8px; border-radius:5px; font-weight:bold;"
+            "background:#1E293B; color:#F8FAFC; padding:9px 11px; border-radius:6px; font-size:10pt;"
         )
         sv.addWidget(self.lbl_color_stats)
 
@@ -472,19 +563,36 @@ class PDBPrintTool(ToolInstance):
         # --- Tab 0: Unified Fused Surface ---
         tab_surf = QtWidgets.QWidget()
         fuse_v = QtWidgets.QVBoxLayout(tab_surf)
+
+        eng_row = QtWidgets.QHBoxLayout()
+        self.lbl_surf_engine = QtWidgets.QLabel()
+        self.combo_surf_engine = QtWidgets.QComboBox()
+        for val in ("gaussian", "ses"):
+            self.combo_surf_engine.addItem("", val)
+        self.combo_surf_engine.currentIndexChanged.connect(self._update_surface_controls)
+        eng_row.addWidget(self.lbl_surf_engine)
+        eng_row.addWidget(self.combo_surf_engine, 1)
+        fuse_v.addLayout(eng_row)
+
         fuse_params = QtWidgets.QHBoxLayout()
+        self.spin_gauss_res = QtWidgets.QDoubleSpinBox()
+        self.spin_gauss_res.setRange(1.8, 8.0)
+        self.spin_gauss_res.setSingleStep(0.2)
         self.spin_probe = QtWidgets.QDoubleSpinBox()
         self.spin_probe.setRange(1.0, 5.0)
         self.spin_probe.setSingleStep(0.1)
         self.spin_grid = QtWidgets.QDoubleSpinBox()
-        self.spin_grid.setRange(0.20, 1.00)
+        self.spin_grid.setRange(0.20, 2.50)
         self.spin_grid.setSingleStep(0.05)
         self.spin_zone = QtWidgets.QDoubleSpinBox()
         self.spin_zone.setRange(2.0, 15.0)
         self.spin_zone.setSingleStep(1.0)
+        self.lbl_gauss_res = QtWidgets.QLabel()
         self.lbl_probe = QtWidgets.QLabel()
         self.lbl_grid = QtWidgets.QLabel()
         self.lbl_zone = QtWidgets.QLabel()
+        fuse_params.addWidget(self.lbl_gauss_res)
+        fuse_params.addWidget(self.spin_gauss_res)
         fuse_params.addWidget(self.lbl_probe)
         fuse_params.addWidget(self.spin_probe)
         fuse_params.addWidget(self.lbl_grid)
@@ -493,6 +601,9 @@ class PDBPrintTool(ToolInstance):
         fuse_params.addWidget(self.spin_zone)
         fuse_v.addLayout(fuse_params)
 
+        self.chk_auto_grid = QtWidgets.QCheckBox()
+        self.chk_auto_grid.toggled.connect(self._update_surface_controls)
+        fuse_v.addWidget(self.chk_auto_grid)
         self.chk_clean_lig = QtWidgets.QCheckBox()
         self.chk_auto_reproject = QtWidgets.QCheckBox()
         fuse_v.addWidget(self.chk_clean_lig)
@@ -505,8 +616,12 @@ class PDBPrintTool(ToolInstance):
         self.btn_proj_only = QtWidgets.QPushButton()
         self.btn_proj_only.setMinimumHeight(34)
         self.btn_proj_only.clicked.connect(self._manual_reproject_only)
+        self.btn_clear_surface = QtWidgets.QPushButton()
+        self.btn_clear_surface.setMinimumHeight(34)
+        self.btn_clear_surface.clicked.connect(self._clear_fused_surface)
         fuse_btns.addWidget(self.btn_fuse, 2)
         fuse_btns.addWidget(self.btn_proj_only, 1)
+        fuse_btns.addWidget(self.btn_clear_surface, 1)
         fuse_v.addLayout(fuse_btns)
         self.tab_builder.addTab(tab_surf, "")
 
@@ -665,10 +780,16 @@ class PDBPrintTool(ToolInstance):
         m_row4.addWidget(self.btn_pi_color)
         mol_v.addLayout(m_row4)
 
+        mol_btns = QtWidgets.QHBoxLayout()
         self.btn_build_mol = QtWidgets.QPushButton()
         self.btn_build_mol.setMinimumHeight(34)
         self.btn_build_mol.clicked.connect(self._build_molecule)
-        mol_v.addWidget(self.btn_build_mol)
+        self.btn_clear_mol = QtWidgets.QPushButton()
+        self.btn_clear_mol.setMinimumHeight(34)
+        self.btn_clear_mol.clicked.connect(self._clear_molecule_mesh)
+        mol_btns.addWidget(self.btn_build_mol, 2)
+        mol_btns.addWidget(self.btn_clear_mol, 1)
+        mol_v.addLayout(mol_btns)
         self.tab_builder.addTab(tab_mol, "")
 
         # --- Tab 3: Magnets & Pocket Clipping ---
@@ -889,9 +1010,22 @@ class PDBPrintTool(ToolInstance):
         prog_row.addWidget(self.btn_cancel_task)
         root_layout.addLayout(prog_row)
 
+        status_row = QtWidgets.QHBoxLayout()
         self.lbl_status = QtWidgets.QLabel()
         self.lbl_status.setWordWrap(True)
-        root_layout.addWidget(self.lbl_status)
+        self.chk_auto_update = QtWidgets.QCheckBox()
+        self.chk_auto_update.setStyleSheet("color:#64748B; font-size:11px;")
+        status_row.addWidget(self.lbl_status, 1)
+        status_row.addWidget(self.chk_auto_update)
+        root_layout.addLayout(status_row)
+
+    def _update_surface_controls(self):
+        is_gauss = (self.combo_surf_engine.currentData() or "gaussian") == "gaussian"
+        self.lbl_gauss_res.setVisible(is_gauss)
+        self.spin_gauss_res.setVisible(is_gauss)
+        self.lbl_probe.setVisible(not is_gauss)
+        self.spin_probe.setVisible(not is_gauss)
+        self.spin_grid.setEnabled(not self.chk_auto_grid.isChecked())
 
     def _update_export_controls(self):
         by_edge = self.radio_longest_edge.isChecked()
@@ -918,8 +1052,14 @@ class PDBPrintTool(ToolInstance):
         self.lbl_header_title.setText(self._tr("header_title"))
         self.lbl_header_sub.setText(self._tr("header_sub"))
         self.lbl_lang.setText(self._tr("lang_label"))
+        self.btn_check_update.setText(self._tr("btn_check_update"))
         self.btn_help.setText(self._tr("btn_help"))
         self.btn_reset.setText(self._tr("btn_reset"))
+        self.chk_auto_update.setText(self._tr("chk_auto_update"))
+        self.btn_upgrade_now.setText(self._tr("btn_upgrade_now"))
+        self.btn_dismiss_update.setText(self._tr("btn_dismiss_update"))
+        if self._pending_update_info:
+            self._refresh_update_banner_text()
 
         self.box_preset.setTitle(self._tr("box_preset"))
         self.lbl_scheme.setText(self._tr("lbl_scheme"))
@@ -962,13 +1102,21 @@ class PDBPrintTool(ToolInstance):
         self.tab_builder.setTabText(2, self._tr("tab_molecule"))
         self.tab_builder.setTabText(3, self._tr("tab_magnets"))
 
+        self.lbl_surf_engine.setText(self._tr("lbl_surf_engine"))
+        self.combo_surf_engine.blockSignals(True)
+        for i, sk in enumerate(("surf_eng_gaussian", "surf_eng_ses")):
+            self.combo_surf_engine.setItemText(i, self._tr(sk))
+        self.combo_surf_engine.blockSignals(False)
+        self.lbl_gauss_res.setText(self._tr("lbl_gauss_res"))
         self.lbl_probe.setText(self._tr("lbl_probe"))
         self.lbl_grid.setText(self._tr("lbl_grid"))
         self.lbl_zone.setText(self._tr("lbl_zone"))
+        self.chk_auto_grid.setText(self._tr("chk_auto_grid"))
         self.chk_clean_lig.setText(self._tr("chk_clean_lig"))
         self.chk_auto_reproject.setText(self._tr("chk_auto_reproject"))
         self.btn_fuse.setText(self._tr("btn_fuse"))
         self.btn_proj_only.setText(self._tr("btn_reproject"))
+        self.btn_clear_surface.setText(self._tr("btn_clear_surface"))
 
         self.lbl_c_width.setText(self._tr("lbl_c_width"))
         self.lbl_c_thick.setText(self._tr("lbl_c_thick"))
@@ -1009,6 +1157,7 @@ class PDBPrintTool(ToolInstance):
         self.btn_carbon_color.setText(self._tr("btn_carbon_color"))
         self.btn_pi_color.setText(self._tr("btn_pi_color"))
         self.btn_build_mol.setText(self._tr("btn_build_mol"))
+        self.btn_clear_mol.setText(self._tr("btn_clear_mol"))
 
         self.chk_magnet_enable.setText(self._tr("chk_magnet_enable"))
         self.chk_split_enable.setText(self._tr("chk_split_enable"))
@@ -1067,8 +1216,8 @@ class PDBPrintTool(ToolInstance):
         if self.current_colors:
             self._rebuild_swatches()
         if self._last_stats_mode is not None:
-            mode, ch_map = self._last_stats_mode
-            self._update_color_stats_label(ch_map, mode=mode)
+            mode, ch_map, diag = self._last_stats_mode
+            self._update_color_stats_label(ch_map, mode=mode, diag=diag)
         else:
             self.lbl_color_stats.setText(self._tr("stats_empty"))
         if self._last_group_view is not None:
@@ -1131,6 +1280,7 @@ class PDBPrintTool(ToolInstance):
         self._rebuild_swatches()
         if not self._loading_prefs:
             self.spin_merge_count.setValue(int(new_count))
+            self._preview_strategy_stats()
         self._persist_current_state()
 
     def _refresh_combo(self, select_name=None):
@@ -1179,11 +1329,17 @@ class PDBPrintTool(ToolInstance):
             if strat_idx >= 0:
                 self.combo_strategy.setCurrentIndex(strat_idx)
 
+            se_idx = self.combo_surf_engine.findData(p.get("surf_engine", "gaussian"))
+            if se_idx >= 0:
+                self.combo_surf_engine.setCurrentIndex(se_idx)
+            self.spin_gauss_res.setValue(float(p.get("gauss_res", 3.0)))
             self.spin_probe.setValue(float(p.get("probe", 1.4)))
-            self.spin_grid.setValue(float(p.get("grid", 0.35)))
+            self.spin_grid.setValue(float(p.get("grid", 0.65)))
+            self.chk_auto_grid.setChecked(bool(p.get("auto_grid", True)))
             self.spin_zone.setValue(float(p.get("zone", 6.0)))
             self.chk_clean_lig.setChecked(bool(p.get("clean_lig", True)))
             self.chk_auto_reproject.setChecked(bool(p.get("auto_reproject", False)))
+            self._update_surface_controls()
 
             self.tab_builder.setCurrentIndex(max(0, min(3, int(p.get("build_tab_idx", 0)))))
             self.spin_c_width.setValue(float(p.get("cartoon_width", 2.6)))
@@ -1257,6 +1413,7 @@ class PDBPrintTool(ToolInstance):
                 self.combo_auto_orient.setCurrentIndex(o_idx)
 
             self.chk_print_check.setChecked(bool(p.get("export_check", True)))
+            self.chk_auto_update.setChecked(bool(p.get("auto_check_updates", True)))
             self.edit_export_dir.setText(p.get("export_dir") or DEFAULT_UI_PREFS["export_dir"])
             self._update_export_controls()
         finally:
@@ -1272,8 +1429,11 @@ class PDBPrintTool(ToolInstance):
             "color_count": int(self.spin_count.value()),
             "contact_dist": round(float(self.spin_dist.value()), 2),
             "strategy": self.combo_strategy.currentData() or "strict_neighbor_entity",
+            "surf_engine": self.combo_surf_engine.currentData() or "gaussian",
+            "gauss_res": round(float(self.spin_gauss_res.value()), 2),
             "probe": round(float(self.spin_probe.value()), 2),
             "grid": round(float(self.spin_grid.value()), 2),
+            "auto_grid": bool(self.chk_auto_grid.isChecked()),
             "zone": round(float(self.spin_zone.value()), 1),
             "clean_lig": bool(self.chk_clean_lig.isChecked()),
             "auto_reproject": bool(self.chk_auto_reproject.isChecked()),
@@ -1324,12 +1484,13 @@ class PDBPrintTool(ToolInstance):
             "export_slicer": self.combo_slicer.currentData() or "bambu",
             "export_check": bool(self.chk_print_check.isChecked()),
             "export_auto_orient": self.combo_auto_orient.currentData() or "off",
+            "auto_check_updates": bool(self.chk_auto_update.isChecked()),
         })
         save_ui_prefs(self.prefs)
 
     def _connect_persistence_signals(self):
         for w in (
-            self.spin_dist, self.spin_probe, self.spin_grid, self.spin_zone,
+            self.spin_dist, self.spin_gauss_res, self.spin_probe, self.spin_grid, self.spin_zone,
             self.spin_c_width, self.spin_c_thick, self.spin_c_coil, self.spin_hbond_mm,
             self.spin_plddt_cutoff,
             self.spin_atom_scale, self.spin_h_scale, self.spin_bond_r,
@@ -1338,25 +1499,108 @@ class PDBPrintTool(ToolInstance):
             self.spin_size_mm, self.spin_scale, self.spin_smooth_mm, self.spin_merge_count,
         ):
             w.valueChanged.connect(self._persist_current_state)
+        self.spin_dist.valueChanged.connect(lambda _v=0: self._loading_prefs or self._preview_strategy_stats())
         for cb in (
-            self.combo_strategy, self.combo_hbond, self.combo_mol_style,
+            self.combo_strategy, self.combo_surf_engine, self.combo_hbond, self.combo_mol_style,
             self.combo_aromatic, self.combo_split_axis, self.combo_mag_engine,
             self.combo_parts, self.combo_slicer, self.combo_auto_orient,
         ):
             cb.currentIndexChanged.connect(self._persist_current_state)
         self.tab_builder.currentChanged.connect(self._persist_current_state)
         for chk in (
-            self.chk_clean_lig, self.chk_auto_reproject, self.chk_disulfide,
+            self.chk_auto_grid, self.chk_clean_lig, self.chk_auto_reproject, self.chk_disulfide,
             self.chk_autostruts, self.chk_verify_hbonds, self.chk_clean_cartoon_lig, self.chk_trim_plddt, self.chk_keep_h,
             self.chk_multi_bonds, self.chk_cpk_colors,
             self.chk_magnet_enable, self.chk_split_enable,
             self.radio_longest_edge, self.radio_scale, self.chk_smooth,
             self.chk_remove_cavities,
             self.chk_carry_colors, self.chk_merge_colors, self.chk_snap_palette,
-            self.chk_print_check,
+            self.chk_print_check, self.chk_auto_update,
         ):
             chk.toggled.connect(self._persist_current_state)
         self.edit_export_dir.editingFinished.connect(self._persist_current_state)
+
+    def _maybe_auto_check_updates(self):
+        if should_auto_check(self.prefs):
+            self._start_update_check(manual=False)
+
+    def _start_update_check(self, manual=False):
+        if self._update_worker is not None and self._update_worker.isRunning():
+            return
+        if manual:
+            self.lbl_status.setText(self._tr("status_checking_update"))
+        w = _UpdateCheckWorker(
+            self._app_version,
+            is_manual=bool(manual),
+            parent=self.tool_window.ui_area,
+        )
+        w.checked.connect(self._on_update_checked)
+        w.finished.connect(lambda: setattr(self, "_update_worker", None))
+        self._update_worker = w
+        w.start()
+
+    def _refresh_update_banner_text(self):
+        info = self._pending_update_info
+        if not info:
+            return
+        note = info.get("notes_zh") if self.lang == "zh" else info.get("notes_en")
+        if not note:
+            note = info.get("notes_en") or info.get("notes_zh") or ""
+        notes_part = f" — {note}" if note else ""
+        self.lbl_update_msg.setText(
+            self._tr(
+                "update_banner_fmt",
+                ver=info.get("latest_version", ""),
+                cur=info.get("current_version", self._app_version),
+                notes=notes_part,
+            )
+        )
+
+    def _on_update_checked(self, info, is_manual):
+        if info is None:
+            if is_manual:
+                self.lbl_status.setText(self._tr("status_update_check_fail"))
+            return
+        self.prefs["last_update_check_ts"] = time.time()
+        save_ui_prefs(self.prefs)
+        if info.get("has_update"):
+            latest_ver = str(info.get("latest_version") or "")
+            if is_manual or self.prefs.get("dismissed_update_version") != latest_ver:
+                self._pending_update_info = info
+                self._refresh_update_banner_text()
+                self.update_banner.show()
+        else:
+            self._pending_update_info = None
+            self.update_banner.hide()
+            if is_manual:
+                self.lbl_status.setText(self._tr("status_up_to_date", cur=self._app_version))
+
+    def _on_upgrade_clicked(self):
+        info = self._pending_update_info or {}
+        self.lbl_status.setText(self._tr("status_upgrading_cx"))
+        dl_url = str(info.get("download_url") or "").strip()
+        try:
+            if dl_url.lower().endswith(".whl"):
+                run(self.session, f"toolshed install {dl_url} reinstall true")
+            else:
+                run(self.session, "toolshed install ChimeraX-PDBPrint")
+            self.lbl_status.setText(self._tr("status_upgrade_cx_ok"))
+            QtWidgets.QMessageBox.information(
+                self.tool_window.ui_area,
+                self._tr("btn_upgrade_now"),
+                self._tr("status_upgrade_cx_ok"),
+            )
+        except Exception:
+            target = info.get("url") or dl_url or "https://cxtoolshed.rbvi.ucsf.edu/apps/chimeraxpdbprint"
+            QtGui.QDesktopServices.openUrl(QtCore.QUrl(str(target)))
+
+    def _on_dismiss_update(self):
+        info = self._pending_update_info or {}
+        latest_ver = str(info.get("latest_version") or "")
+        self.update_banner.hide()
+        if latest_ver:
+            self.prefs["dismissed_update_version"] = latest_ver
+            save_ui_prefs(self.prefs)
 
     def _open_help(self):
         run(self.session, f"help {self.help}", log=False)
@@ -1517,24 +1761,29 @@ class PDBPrintTool(ToolInstance):
             sub_l.addStretch()
             self.manual_layout.addWidget(sub_w)
 
-    def _update_color_stats_label(self, chain_hex, mode="actual"):
-        self._last_stats_mode = (mode, dict(chain_hex))
+    def _update_color_stats_label(self, chain_hex, mode="actual", diag=None):
+        self._last_stats_mode = (mode, dict(chain_hex), diag)
         if not chain_hex:
             self.lbl_color_stats.setText(self._tr("stats_empty"))
             return
-        buckets = defaultdict(list)
-        for cid, hc in chain_hex.items():
-            buckets[hc].append(cid)
-        detail = " | ".join(f"{hc}({','.join(cs)})" for hc, cs in buckets.items())
-        self.lbl_color_stats.setText(
-            self._tr(
-                "stats_fmt",
-                prefix=self._tr(f"stats_{mode}"),
-                n_used=len(buckets),
-                max_slots=len(self.current_colors),
-                detail=detail,
+        if diag is not None:
+            self.lbl_color_stats.setText(
+                format_diagnostics_html(diag, chain_hex, I18N.get(self.lang, I18N["zh"]), mode=mode)
             )
-        )
+        else:
+            buckets = defaultdict(list)
+            for cid, hc in chain_hex.items():
+                buckets[hc].append(cid)
+            detail = " | ".join(f"{hc}({','.join(cs)})" for hc, cs in buckets.items())
+            self.lbl_color_stats.setText(
+                self._tr(
+                    "stats_fmt",
+                    prefix=self._tr(f"stats_{mode}"),
+                    n_used=len(buckets),
+                    max_slots=len(self.current_colors),
+                    detail=detail,
+                )
+            )
 
     def _preview_strategy_stats(self):
         structs = all_atomic_structures(self.session)
@@ -1544,13 +1793,11 @@ class PDBPrintTool(ToolInstance):
         if strategy in RESIDUE_STRATEGIES:
             self.lbl_color_stats.setText(self._tr("stats_empty"))
             return
-        chain_hex, _ = smart_color_chains(
-            structs[0],
-            self.current_colors,
-            strategy=strategy,
-            contact_dist=float(self.spin_dist.value()),
-        )
-        self._update_color_stats_label(chain_hex, mode="preview")
+        analysis = analyze_structure_chains(structs[0], contact_dist=float(self.spin_dist.value()))
+        from .coloring import assign_homology_colors
+        chain_hex, _ = assign_homology_colors(analysis, self.current_colors, strategy=strategy)
+        diag = evaluate_coloring_diagnostics(analysis, chain_hex, len(self.current_colors), strategy=strategy)
+        self._update_color_stats_label(chain_hex, mode="preview", diag=diag)
 
     def _manual_color_chains(self, struct_obj, cids, btn):
         col = QtWidgets.QColorDialog.getColor(
@@ -1566,7 +1813,14 @@ class PDBPrintTool(ToolInstance):
         self._style_swatch(btn, hex_c)
         for c in cids:
             self._current_chain_hex[c] = hex_c
-        self._update_color_stats_label(self._current_chain_hex, mode="manual")
+        strategy = self.combo_strategy.currentData() or "strict_neighbor_entity"
+        diag = None
+        if strategy not in RESIDUE_STRATEGIES:
+            analysis = analyze_structure_chains(struct_obj, contact_dist=float(self.spin_dist.value()))
+            diag = evaluate_coloring_diagnostics(
+                analysis, self._current_chain_hex, len(self.current_colors), strategy=strategy
+            )
+        self._update_color_stats_label(self._current_chain_hex, mode="manual", diag=diag)
         reproj = self._reproject_surfaces(struct_obj)
         self.lbl_status.setText(
             self._tr("status_manual_reproj" if reproj else "status_manual", cids=",".join(cids), hex=hex_c)
@@ -1612,11 +1866,12 @@ class PDBPrintTool(ToolInstance):
             self._seed_counter += 1
             seed = self._seed_counter
 
-        chain_hex, (valid_chains, groups) = smart_color_chains(
-            struct_obj,
+        from .coloring import assign_homology_colors
+        analysis = analyze_structure_chains(struct_obj, contact_dist=float(self.spin_dist.value()))
+        chain_hex, (valid_chains, groups) = assign_homology_colors(
+            analysis,
             self.current_colors,
             strategy=strategy,
-            contact_dist=float(self.spin_dist.value()),
             shuffle_seed=seed,
         )
         if not chain_hex:
@@ -1630,7 +1885,8 @@ class PDBPrintTool(ToolInstance):
             run(self.session, f"color #{mid}/{','.join(cids)} {hc}", log=False)
 
         self._current_chain_hex = dict(chain_hex)
-        self._update_color_stats_label(self._current_chain_hex, mode="actual")
+        diag = evaluate_coloring_diagnostics(analysis, chain_hex, len(self.current_colors), strategy=strategy)
+        self._update_color_stats_label(self._current_chain_hex, mode="actual", diag=diag)
         self._rebuild_manual_panel(struct_obj, valid_chains, groups, chain_hex)
         reprojected = self._reproject_surfaces(struct_obj)
 
@@ -1653,6 +1909,8 @@ class PDBPrintTool(ToolInstance):
 
         struct_obj = structs[0]
         mid = struct_obj.id_string
+        engine = self.combo_surf_engine.currentData() or "gaussian"
+        gauss_res = round(self.spin_gauss_res.value(), 2)
         probe = round(self.spin_probe.value(), 2)
         grid = round(self.spin_grid.value(), 2)
         zone_dist = round(self.spin_zone.value(), 1)
@@ -1663,7 +1921,6 @@ class PDBPrintTool(ToolInstance):
         try:
             clear_print_helper_models(self.session, prefixes=("Print_",))
             if self.chk_clean_lig.isChecked():
-                run(self.session, f"delete #{mid} & (solvent | ligand)", log=False)
                 for child in struct_obj.child_models():
                     if "surface" not in (child.name or "").lower():
                         run(self.session, f"hide #{child.id_string} models", log=False)
@@ -1680,27 +1937,65 @@ class PDBPrintTool(ToolInstance):
                 QtWidgets.QMessageBox.warning(self.tool_window.ui_area, self._tr("warn_title"), self._tr("warn_no_struct"))
                 return False
 
-            radii = np.asarray(atoms.radii, dtype=np.float32)
+            if self.chk_clean_lig.isChecked():
+                from chimerax.atomic import Atoms
+                poly_atoms = [a for a in atoms if a.residue is not None and a.residue.polymer_type > 0]
+                if poly_atoms:
+                    sel_atoms = Atoms(poly_atoms)
+                else:
+                    non_solv = [
+                        a for a in atoms
+                        if a.residue is None or (
+                            not getattr(a.residue, "is_solvent", False)
+                            and (a.residue.name or "").upper() not in ("HOH", "WAT", "DOD")
+                        )
+                    ]
+                    sel_atoms = Atoms(non_solv) if non_solv else atoms
+            else:
+                sel_atoms = atoms
+
+            radii = np.asarray(sel_atoms.radii, dtype=np.float32)
             valid = np.isfinite(radii) & (radii > 0.0)
             if not np.any(valid):
                 self._task_t0 = 0.0
                 QtWidgets.QMessageBox.warning(self.tool_window.ui_area, self._tr("warn_title"), self._tr("warn_no_struct"))
                 return False
 
-            xyz = np.asarray(atoms.coords, dtype=np.float32)[valid].copy()
+            xyz = np.asarray(sel_atoms.coords, dtype=np.float32)[valid].copy()
             radii = radii[valid].copy()
-            rgba = np.asarray(atoms.colors, dtype=np.uint8)[valid].copy()
+            rgba = np.asarray(sel_atoms.colors, dtype=np.uint8)[valid].copy()
         except Exception as e:
             self._task_t0 = 0.0
             self.lbl_status.setText(self._tr("status_fuse_err", err=e))
             QtWidgets.QMessageBox.critical(self.tool_window.ui_area, self._tr("err_fuse_title"), str(e))
             return False
 
+        if self.chk_auto_grid.isChecked():
+            longest = float(self.spin_size_mm.value()) if self.radio_longest_edge.isChecked() else None
+            scale = float(self.spin_scale.value()) if self.radio_scale.isChecked() else None
+            grid = compute_auto_grid_spacing(
+                xyz,
+                target_longest_mm=longest or 120.0,
+                scale_mm_per_angstrom=scale,
+                engine=engine,
+                resolution=gauss_res,
+            )
+
         self._pending_export_path = then_export_path
-        self._set_busy(True, cancellable=True, indeterminate=False, status_key="stage_fuse_sas")
+        init_key = "stage_fuse_gauss" if engine == "gaussian" else "stage_fuse_sas"
+        self._set_busy(True, cancellable=True, indeterminate=False, status_key=init_key)
         self.btn_cancel_task.setEnabled(True)
         w = _FuseSurfaceWorker(
-            struct_obj, xyz, radii, rgba, probe, grid, zone_dist, parent=self.tool_window.ui_area
+            struct_obj,
+            xyz,
+            radii,
+            rgba,
+            probe,
+            grid,
+            zone_dist,
+            engine=engine,
+            gauss_res=gauss_res,
+            parent=self.tool_window.ui_area,
         )
         w.progress.connect(self._on_worker_progress)
         w.finished_ok.connect(self._on_fuse_finished)
@@ -1765,6 +2060,38 @@ class PDBPrintTool(ToolInstance):
         self.btn_cancel_task.setEnabled(True)
         self.lbl_status.setText(self._tr("status_fuse_err", err=err))
         QtWidgets.QMessageBox.critical(self.tool_window.ui_area, self._tr("err_fuse_title"), err)
+
+    def _restore_structure_view(self, struct_obj):
+        """Restore ChimeraX ribbon/ligand or atomic display after clearing generated print surfaces."""
+        mid = struct_obj.id_string
+        for child in struct_obj.child_models():
+            if "surface" not in (child.name or "").lower():
+                run(self.session, f"show #{child.id_string} models", log=False)
+        if any(r.polymer_type > 0 for r in struct_obj.residues):
+            run(self.session, f"show #{mid} cartoons", log=False)
+            run(self.session, f"show #{mid} & ligand atoms", log=False)
+        else:
+            run(self.session, f"show #{mid} atoms", log=False)
+
+    def _clear_fused_surface(self):
+        if self._is_busy():
+            return
+        clear_print_helper_models(self.session, prefixes=("Print_FusedSurface",))
+        for st in all_atomic_structures(self.session):
+            run(self.session, f"surface close #{st.id_string}", log=False)
+            old_surfs = [cm for cm in st.child_models() if "surface" in (cm.name or "").lower()]
+            if old_surfs:
+                self.session.models.close(old_surfs)
+            self._restore_structure_view(st)
+        self.lbl_status.setText(self._tr("status_surf_cleared"))
+
+    def _clear_molecule_mesh(self):
+        if self._is_busy():
+            return
+        clear_print_helper_models(self.session, prefixes=("Print_Molecule",))
+        for st in all_atomic_structures(self.session):
+            self._restore_structure_view(st)
+        self.lbl_status.setText(self._tr("status_mol_cleared"))
 
     def _build_cartoon(self):
         structs = all_atomic_structures(self.session)
@@ -1936,9 +2263,11 @@ class PDBPrintTool(ToolInstance):
             self.btn_scan_groups,
             self.btn_fuse,
             self.btn_proj_only,
+            self.btn_clear_surface,
             self.btn_build_cartoon,
             self.btn_clear_cartoon_struts,
             self.btn_build_mol,
+            self.btn_clear_mol,
             self.btn_preview_cost,
             self.btn_export_3mf,
             self.btn_one_click_all,
@@ -2103,7 +2432,7 @@ class PDBPrintTool(ToolInstance):
         try:
             ver = importlib_metadata.version("ChimeraX-PDBPrint")
         except Exception:
-            ver = "0.6.3"
+            ver = "0.6.4"
         slicer = self.combo_slicer.currentData() or "bambu"
         url = f"https://pdbprint.com/?source=chimerax&version={ver}&slicer={slicer}"
         QtGui.QDesktopServices.openUrl(QtCore.QUrl(url))

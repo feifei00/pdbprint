@@ -10,6 +10,7 @@ from .core.coloring import (
     RESIDUE_STRATEGIES,
     analyze_chains_from_arrays,
     assign_homology_colors,
+    evaluate_coloring_diagnostics,
 )
 from .core.color_quant import hex_to_rgb
 from .core.wrl_parser import parse_wrl_to_parts

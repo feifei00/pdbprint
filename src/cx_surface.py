@@ -198,6 +198,102 @@ def compute_ses_surface_staged(
     return ses_va, ses_na, ses_ta, s
 
 
+def compute_auto_grid_spacing(
+    xyz,
+    target_longest_mm=120.0,
+    scale_mm_per_angstrom=None,
+    engine="gaussian",
+    resolution=3.0,
+):
+    """Compute a 0.4 mm nozzle-matched grid spacing (in Å) from structure extent and target print scale."""
+    coords = np.asarray(xyz, dtype=np.float32)
+    if len(coords) == 0:
+        return 0.65 if engine == "gaussian" else 0.50
+    extent_a = max(1.0, float(np.max(coords.max(axis=0) - coords.min(axis=0))))
+    if scale_mm_per_angstrom is not None and float(scale_mm_per_angstrom) > 0.0:
+        scale = float(scale_mm_per_angstrom)
+    else:
+        scale = float(target_longest_mm or 120.0) / extent_a
+    nozzle_grid_a = 0.35 / max(scale, 1e-4)
+    if engine == "gaussian":
+        g = min(nozzle_grid_a, max(0.35, float(resolution) / 3.2))
+        g = max(0.35, min(1.50, g))
+    else:
+        g = max(0.35, min(1.20, nozzle_grid_a))
+    return round(float(g), 2)
+
+
+def compute_gaussian_surface_staged(
+    xyz,
+    resolution=3.0,
+    grid_spacing=0.8,
+    max_voxels=120_000_000,
+    progress_cb=None,
+    cancel_event=None,
+):
+    """
+    Compute a smooth, 1-pass Gaussian molecular print surface using ChimeraX's C++ molmap
+    routines off the Qt GUI thread. Returns `(verts_f32, normals_f32, tris_i32, used_grid_spacing)`.
+    """
+    coords = np.asarray(xyz, dtype=np.float32)
+    if len(coords) == 0:
+        raise ValueError("No valid atoms provided for surface generation.")
+
+    res = max(1.5, float(resolution))
+    s = max(0.20, float(grid_spacing))
+    pad = 3.0 * res
+    xyz_min = coords.min(axis=0)
+    xyz_max = coords.max(axis=0)
+    shape = [int(math.ceil((xyz_max[a] - xyz_min[a] + 2.0 * pad) / s)) for a in (2, 1, 0)]
+    total_voxels = int(shape[0]) * int(shape[1]) * int(shape[2])
+    if total_voxels > int(max_voxels):
+        s = float(s * ((float(total_voxels) / float(max_voxels)) ** (1.0 / 3.0)))
+
+    def _chk():
+        if cancel_event is not None and cancel_event.is_set():
+            raise InterruptedError("Operation cancelled")
+
+    def _prog(pct, key):
+        if progress_cb is not None:
+            progress_cb(pct, key)
+
+    _chk()
+    try:
+        from chimerax.geometry import vector
+        from chimerax.map import contour_surface
+        from chimerax.map.molmap import add_gaussians, bounding_grid
+        from chimerax.map_data import interpolate_volume_data
+    except ImportError:
+        _prog(20, "stage_fuse_gauss")
+        from chimerax.surface.gaussian import gaussian_surface
+        weights = np.ones(len(coords), dtype=np.float32)
+        va, na, ta, _ = gaussian_surface(coords, weights, res, grid_spacing=s)
+        _chk()
+        return va, na, ta, s
+
+    _prog(15, "stage_fuse_gauss")
+    sdev = res / (math.pi * math.sqrt(2.0))
+    grid = bounding_grid(coords, s, pad)
+    weights = np.ones(len(coords), dtype=np.float32)
+    add_gaussians(grid, coords, weights, sdev, 5)
+    _chk()
+
+    _prog(50, "stage_fuse_contour")
+    m = grid.full_matrix()
+    mxyz, _ = interpolate_volume_data(coords, grid.xyz_to_ijk_transform, m)
+    level = 0.5 * float(np.min(mxyz)) if len(mxyz) > 0 else 0.0
+    if not math.isfinite(level) or level <= 0.0:
+        level = max(0.5 * float(np.max(m)), 1e-4)
+    va, ta, na = contour_surface(m, level, cap_faces=True, calculate_normals=True)
+
+    tf = grid.ijk_to_xyz_transform
+    tf.transform_points(va, in_place=True)
+    tf.transform_normals(na, in_place=True)
+    vector.normalize_vectors(na)
+    _chk()
+    return va, na, ta, s
+
+
 def project_atom_colors_to_vertices(
     verts,
     atom_xyz,

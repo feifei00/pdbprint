@@ -43,14 +43,15 @@ def _find_blender_exe():
     return shutil.which("blender")
 
 
-def _copy_clean_tree(src_dir, dst_dir):
+def _copy_clean_tree(src_dir, dst_dir, exclude_files=None):
+    excluded = set(exclude_files or ())
     for dirpath, dirnames, filenames in os.walk(src_dir):
         dirnames[:] = [d for d in sorted(dirnames) if d not in ("__pycache__", ".git", ".pytest_cache")]
         rel_dir = os.path.relpath(dirpath, src_dir)
         target_dir = dst_dir if rel_dir == "." else os.path.join(dst_dir, rel_dir)
         os.makedirs(target_dir, exist_ok=True)
         for fname in sorted(filenames):
-            if fname.endswith((".pyc", ".pyo")):
+            if fname.endswith((".pyc", ".pyo")) or fname in excluded:
                 continue
             shutil.copy2(os.path.join(dirpath, fname), os.path.join(target_dir, fname))
 
@@ -67,7 +68,7 @@ def build_blender_zip(version=VERSION):
     stage = tempfile.mkdtemp(prefix="pdbprint_bl_stage_")
     try:
         _copy_clean_tree(BLENDER_ADDON_DIR, stage)
-        _copy_clean_tree(CORE_DIR, os.path.join(stage, "core"))
+        _copy_clean_tree(CORE_DIR, os.path.join(stage, "core"), exclude_files={"update_check.py"})
         with open(os.path.join(stage, "LICENSE"), "w", encoding="utf-8") as f:
             f.write(_EXT_LICENSE_TEXT)
 
@@ -110,6 +111,8 @@ def build_blender_zip(version=VERSION):
         missing = required - names
         if missing:
             raise RuntimeError(f"ZIP verification failed, missing: {sorted(missing)}")
+        if "core/update_check.py" in names:
+            raise RuntimeError("Blender package must not include update_check.py")
 
     size_kb = os.path.getsize(out_zip) / 1024.0
     print(f"[build_blender_addon] Built & validated {out_zip} ({len(names)} files, {size_kb:.1f} KB)")

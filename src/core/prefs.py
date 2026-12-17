@@ -72,8 +72,11 @@ DEFAULT_UI_PREFS = {
     "color_count": 8,
     "contact_dist": 7.0,
     "strategy": "strict_neighbor_entity",
+    "surf_engine": "gaussian",
+    "gauss_res": 3.0,
     "probe": 1.4,
-    "grid": 0.35,
+    "grid": 0.65,
+    "auto_grid": True,
     "zone": 6.0,
     "clean_lig": True,
     "auto_reproject": False,
@@ -130,6 +133,9 @@ DEFAULT_UI_PREFS = {
     "pymol_smooth_iters": 3,
     "pymol_plddt_trim": False,
     "pymol_plddt_cutoff": 70.0,
+    "auto_check_updates": True,
+    "last_update_check_ts": 0.0,
+    "dismissed_update_version": "",
 }
 
 

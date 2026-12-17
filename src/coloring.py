@@ -11,6 +11,8 @@ from .core.coloring import (
     analyze_chains_from_arrays,
     assign_homology_colors,
     color_dist,
+    evaluate_coloring_diagnostics,
+    format_diagnostics_html,
     pick_max_contrast,
 )
 
