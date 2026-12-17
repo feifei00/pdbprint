@@ -53,29 +53,38 @@ def should_auto_check(prefs, now_ts=None):
 
 def fetch_latest_release(
     host="chimerax",
-    current_version="0.6.4",
+    current_version="0.6.5",
     url=UPDATE_URL,
     timeout=HTTP_TIMEOUT_SEC,
+    retries=3,
 ):
     """Fetch release metadata from static endpoint without sending telemetry.
 
-    Returns a normalized dict on success or None if offline/timeout/malformed.
+    Retries transient TLS/network resets cleanly; returns None if still offline.
     """
     host_key = str(host or "chimerax").strip().lower()
     ua = f"PDBPrint-{host_key}/{current_version} (Mozilla/5.0)"
-    req = urllib.request.Request(
-        str(url),
-        headers={
-            "User-Agent": ua,
-            "Accept": "application/json",
-        },
-        method="GET",
-    )
+    attempts = max(1, int(retries))
+    raw = None
+    for _ in range(attempts):
+        req = urllib.request.Request(
+            str(url),
+            headers={
+                "User-Agent": ua,
+                "Accept": "application/json",
+                "Connection": "close",
+            },
+            method="GET",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=float(timeout)) as resp:
+                raw = resp.read(_MAX_RESPONSE_BYTES + 1)
+            break
+        except Exception:
+            raw = None
+    if not raw or len(raw) > _MAX_RESPONSE_BYTES:
+        return None
     try:
-        with urllib.request.urlopen(req, timeout=float(timeout)) as resp:
-            raw = resp.read(_MAX_RESPONSE_BYTES + 1)
-        if not raw or len(raw) > _MAX_RESPONSE_BYTES:
-            return None
         data = json.loads(raw.decode("utf-8"))
         if not isinstance(data, dict):
             return None
