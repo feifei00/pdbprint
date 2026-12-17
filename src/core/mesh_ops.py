@@ -5,8 +5,8 @@ import numpy as np
 from .types import PartMesh
 
 PRINTER_BEDS = {
-    "H3C": (330.0, 320.0, 325.0),
-    "P3C": (256.0, 256.0, 260.0),
+    "standard": (256.0, 256.0, 256.0),
+    "large": (330.0, 320.0, 325.0),
 }
 
 
@@ -405,7 +405,7 @@ def process_parts(parts, smooth=True, max_flat_mm=0.05, remove_cavities=True):
 
 
 def analyze_printability(parts, lang="zh", proximity_mm=0.45):
-    """Compute mesh manifoldness, 0.45mm proximity printed bodies, interior cavities, and H3C/P3C bed fit."""
+    """Compute mesh manifoldness, 0.45mm proximity printed bodies, interior cavities, and build-volume fit."""
     if not parts:
         return {"ok": False, "html": ""}
 
@@ -462,8 +462,8 @@ def analyze_printability(parts, lang="zh", proximity_mm=0.45):
     area_cm2 = total_area_mm2 / 100.0
     pla_g = vol_cm3 * 1.24
 
-    fits_h3c = bool(np.all(dims <= np.array(PRINTER_BEDS["H3C"])))
-    fits_p3c = bool(np.all(dims <= np.array(PRINTER_BEDS["P3C"])))
+    fits_standard = bool(np.all(dims <= np.array(PRINTER_BEDS["standard"])))
+    fits_large = bool(np.all(dims <= np.array(PRINTER_BEDS["large"])))
     watertight = boundary_edges == 0 and nonmanifold_edges == 0
 
     all_rgb = np.vstack([p.tri_rgb for p in parts])
@@ -490,12 +490,12 @@ def analyze_printability(parts, lang="zh", proximity_mm=0.45):
         "interior_cavities": interior_cavities,
         "n_colors": n_colors,
         "watertight": watertight,
-        "fits_h3c": fits_h3c,
-        "fits_p3c": fits_p3c,
+        "fits_standard": fits_standard,
+        "fits_large": fits_large,
     }
 
     if lang == "zh":
-        dfm_bed = "🟢 P3C/H3C 均适配" if fits_p3c else ("🟡 需路由至 H3C 大床" if fits_h3c else "🔴 超出 H3C 最大尺寸")
+        dfm_bed = "🟢 适配常规桌面打印床 (≤256 mm)" if fits_standard else ("🟡 需大尺寸打印床 (≤320 mm)" if fits_large else "🔴 超出常规大尺寸打印床 (>320 mm)")
         dfm_shell = (
             f"🟢 单一打印体 (融合 {total_shells} 个壳体)"
             if printed_bodies == 1
@@ -504,8 +504,8 @@ def analyze_printability(parts, lang="zh", proximity_mm=0.45):
         cav_note = f" · 内部空腔 {interior_cavities} 处" if interior_cavities else ""
         dfm_wt = "🟢 水密流形通过" if watertight else f"🟡 开放边 {boundary_edges} / 非流形 {nonmanifold_edges}"
         dfm_col = (
-            f"🟢 {n_colors} 色 (P3C 6+1 完美适配)" if n_colors <= 6
-            else (f"🟢 {n_colors} 色 (H3C 8+1 完美适配)" if n_colors <= 8 else f"🔴 {n_colors} 色超出 H3C 8色上限，建议合并颜色")
+            f"🟢 {n_colors} 色 (单色/多色直打)" if n_colors <= 15
+            else f"🟡 {n_colors} 色 (建议合并至 ≤15 槽位以适配主流切片软件)"
         )
         html = (
             f"<b>[PDBPrint 3MF DFM-01~06 体检报告]</b><br>"
@@ -515,7 +515,7 @@ def analyze_printability(parts, lang="zh", proximity_mm=0.45):
             f"• <b>DFM 水密门禁</b>: {dfm_wt} · 表面积 {area_cm2:.1f} cm² · 体积 {vol_cm3:.1f} cm³ (~{pla_g:.1f} g PLA)"
         )
     else:
-        dfm_bed = "GREEN (Fits P3C & H3C)" if fits_p3c else ("YELLOW (Route to H3C)" if fits_h3c else "RED (Exceeds H3C)")
+        dfm_bed = "GREEN (Fits standard 256 mm bed)" if fits_standard else ("YELLOW (Requires large-format bed)" if fits_large else "RED (Exceeds 320 mm large bed)")
         dfm_shell = (
             f"GREEN (1 printed body across {total_shells} shell(s))"
             if printed_bodies == 1
@@ -524,8 +524,8 @@ def analyze_printability(parts, lang="zh", proximity_mm=0.45):
         cav_note = f" · {interior_cavities} interior cavity(s)" if interior_cavities else ""
         dfm_wt = "GREEN (Watertight manifold)" if watertight else f"YELLOW (open edges: {boundary_edges}, non-manifold: {nonmanifold_edges})"
         dfm_col = (
-            f"GREEN ({n_colors} colors, fits P3C 6+1)" if n_colors <= 6
-            else (f"GREEN ({n_colors} colors, fits H3C 8+1)" if n_colors <= 8 else f"RED ({n_colors} colors exceeds H3C 8-color limit)")
+            f"GREEN ({n_colors} color(s))" if n_colors <= 15
+            else f"YELLOW ({n_colors} colors - consider merging to <=15 slicer slots)"
         )
         html = (
             f"<b>[PDBPrint 3MF DFM-01..06 Printability Report]</b><br>"

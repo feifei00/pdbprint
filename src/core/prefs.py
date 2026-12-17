@@ -11,10 +11,9 @@ PREFS_FILE = os.path.join(CONFIG_DIR, "ui_prefs.json")
 LEGACY_CONFIG_DIRS = [
     os.path.join(os.path.expanduser("~"), ".chimerax_protein3mf"),
 ]
-LEGACY_PALETTE_FILE = r"C:\ChimeraX_Plugins\h3c_palettes.json"
 
 DEFAULT_PALETTES = {
-    "拓竹_Matte_PLA现货直打(8色_H3C满配)": [
+    "Matte PLA 自然柔和 (8色)": [
         "#EFECE6",
         "#3B7EA1",
         "#7A9E7E",
@@ -24,7 +23,7 @@ DEFAULT_PALETTES = {
         "#C84B4B",
         "#6C757D",
     ],
-    "Okabe-Ito_顶刊色盲友好(8色_H3C满配)": [
+    "Okabe-Ito 顶刊色盲友好 (8色)": [
         "#0072B2",
         "#E69F00",
         "#009E73",
@@ -34,7 +33,7 @@ DEFAULT_PALETTES = {
         "#F0E442",
         "#8C96A0",
     ],
-    "PDB-101_Goodsell改良3D打印风(8色_H3C满配)": [
+    "PDB-101 Goodsell 科研风 (8色)": [
         "#76C893",
         "#52B69A",
         "#6BAED6",
@@ -44,7 +43,7 @@ DEFAULT_PALETTES = {
         "#F3E5AB",
         "#D4C5B9",
     ],
-    "莫兰迪哑光雕塑(8色_留1槽给支撑)": [
+    "莫兰迪哑光雕塑 (8色)": [
         "#5C6B73",
         "#D97757",
         "#5B8C85",
@@ -54,7 +53,7 @@ DEFAULT_PALETTES = {
         "#EAE4DC",
         "#C98CA7",
     ],
-    "高对比科研标准(8色_留1槽给支撑)": [
+    "高对比科研标准 (8色)": [
         "#E63946",
         "#457B9D",
         "#F4A261",
@@ -69,7 +68,7 @@ DEFAULT_PALETTES = {
 DEFAULT_UI_PREFS = {
     "lang": "zh",
     "export_dir": os.path.join(os.path.expanduser("~"), "Desktop"),
-    "palette_name": "拓竹_Matte_PLA现货直打(8色_H3C满配)",
+    "palette_name": "Matte PLA 自然柔和 (8色)",
     "color_count": 8,
     "contact_dist": 7.0,
     "strategy": "strict_neighbor_entity",
@@ -176,7 +175,7 @@ def load_palettes(palettes_path=None, legacy_dirs=None):
     path = palettes_path or PALETTE_FILE
     if not os.path.exists(path):
         legacy_p = _find_legacy_file("palettes.json", legacy_dirs=legacy_dirs)
-        candidates = [c for c in (legacy_p, LEGACY_PALETTE_FILE) if c and os.path.exists(c)]
+        candidates = [legacy_p] if legacy_p and os.path.exists(legacy_p) else []
         for cand in candidates:
             try:
                 with open(cand, "r", encoding="utf-8") as f:

@@ -5,7 +5,7 @@
 ---
 
 ## 1. 待上传 Wheel 文件路径
-`E:\分子模型打印系统开发\chimerax-protein3mf\dist\chimerax_pdbprint-0.4.1-py3-none-any.whl`
+`E:\分子模型打印系统开发\chimerax-protein3mf\dist\chimerax_pdbprint-0.6.2-py3-none-any.whl`
 
 ---
 
@@ -41,7 +41,7 @@
 
 ### Usage
 - Menu: **Tools -> General -> PDBPrint**
-- Command: `pdbprint` (or alias `h3c_color`)
+- Command: `pdbprint`
 
 ### Privacy & Offline Guarantee
 All mesh processing, coloring, DFM checks, and 3MF generation execute **100% locally on the user's machine**. No molecular coordinates or telemetry are uploaded. The optional `pdbprint.com` button only opens an external browser tab when clicked by the user.
