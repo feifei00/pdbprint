@@ -1,14 +1,14 @@
 schema_version = "1.0.0"
 
 id = "pdbprint_blender"
-version = "0.6.3"
+version = "0.6.6"
 name = "PDBPrint Multi-Color 3MF Studio"
 tagline = "Export single-mesh multi-color 3MF from MolecularNodes"
 maintainer = "Yunjie Shi <shiyunjie@gmail.com>"
 type = "add-on"
 
 website = "https://pdbprint.com"
-tags = ["Import-Export", "3D View"]
+tags = ["Import-Export"]
 
 blender_version_min = "4.2.0"
 license = ["SPDX:GPL-3.0-or-later"]

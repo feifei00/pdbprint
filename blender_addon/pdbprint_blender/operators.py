@@ -1,7 +1,6 @@
-"""Blender Properties and Modal/Background Operators for PDBPrint 3MF Studio."""
+"""Blender Properties and Staged Modal Operators for PDBPrint 3MF Studio."""
 
 import os
-import threading
 import time
 
 import bpy
@@ -33,8 +32,21 @@ RUNTIME_STATE = {
     "status": "",
     "last_report": "",
     "error": "",
-    "cancel_event": None,
+    "cancel_flag": None,
 }
+
+
+class _CancelFlag:
+    """Single-threaded cancellation flag compatible with core cancel_event interface."""
+
+    def __init__(self):
+        self._cancelled = False
+
+    def set(self):
+        self._cancelled = True
+
+    def is_set(self):
+        return self._cancelled
 
 
 def _palette_enum_items(self, context):
@@ -287,8 +299,7 @@ class PDBPRINT_OT_export_3mf(bpy.types.Operator):
     blocking: BoolProperty(default=False, options={"HIDDEN"})
 
     _timer = None
-    _thread = None
-    _result = None
+    _state = None
     _t0 = 0.0
 
     def invoke(self, context, event):
@@ -342,84 +353,174 @@ class PDBPRINT_OT_export_3mf(bpy.types.Operator):
             self.report({"INFO"}, msg)
             return {"FINISHED"}
 
-        cancel_ev = threading.Event()
+        cancel_flag = _CancelFlag()
         RUNTIME_STATE.update({
             "running": True,
             "progress": 5,
             "stage": cfg["tr"]["stage_clean"],
             "elapsed": 0.0,
             "error": "",
-            "cancel_event": cancel_ev,
+            "cancel_flag": cancel_flag,
         })
-        self._result = {"cfg": cfg}
+        self._state = {
+            "step": 0,
+            "parts": raw_parts,
+            "neg_map": {},
+            "p_rep": None,
+            "res": None,
+            "cfg": cfg,
+            "out_path": out_path,
+            "cancel_flag": cancel_flag,
+        }
         self._t0 = time.perf_counter()
-
-        def _worker():
-            try:
-                def _pcb(pct, msg):
-                    RUNTIME_STATE["progress"] = int(pct)
-                    RUNTIME_STATE["stage"] = msg
-
-                self._result["out"] = _run_pipeline(
-                    raw_parts,
-                    cfg,
-                    out_path=out_path,
-                    inspect_only=False,
-                    progress_cb=_pcb,
-                    cancel_event=cancel_ev,
-                )
-            except InterruptedError:
-                self._result["cancelled"] = True
-            except Exception as exc:
-                self._result["error"] = str(exc)
-
-        self._thread = threading.Thread(target=_worker, daemon=True)
-        self._thread.start()
         wm = context.window_manager
         wm.progress_begin(0, 100)
-        self._timer = wm.event_timer_add(0.1, window=context.window)
+        self._timer = wm.event_timer_add(0.02, window=context.window)
         wm.modal_handler_add(self)
         return {"RUNNING_MODAL"}
 
+    def _run_next_stage(self):
+        st = self._state
+        cfg = st["cfg"]
+        step = st["step"]
+        cancel_flag = st["cancel_flag"]
+        if cancel_flag.is_set():
+            raise InterruptedError()
+
+        if step == 0:
+            RUNTIME_STATE["progress"] = 15
+            RUNTIME_STATE["stage"] = cfg["tr"]["stage_clean"]
+            parts, _ = scale_parts_to_mm(
+                st["parts"],
+                longest_edge_mm=cfg["size_mm"] if cfg["scale_mode"] == "longest_edge" else None,
+                scale_mm_per_angstrom=cfg["scale_factor"] if cfg["scale_mode"] == "fixed_mm" else None,
+                carry_colors=cfg["carry_colors"],
+            )
+            st["parts"] = parts
+        elif step == 1:
+            RUNTIME_STATE["progress"] = 30
+            RUNTIME_STATE["stage"] = cfg["tr"]["stage_clean"]
+            st["parts"] = process_parts(
+                st["parts"],
+                smooth=cfg["smooth"],
+                max_flat_mm=cfg["smooth_mm"],
+                remove_cavities=cfg["remove_cavities"],
+            )
+        elif step == 2:
+            RUNTIME_STATE["progress"] = 45
+            RUNTIME_STATE["stage"] = cfg["tr"]["stage_color"]
+            if cfg["carry_colors"]:
+                if cfg["snap_palette"] and cfg["active_palette"]:
+                    st["parts"], _ = apply_color_quantization(st["parts"], target_palette_hex=cfg["active_palette"])
+                elif cfg["merge_colors"]:
+                    st["parts"], _ = apply_color_quantization(st["parts"], max_colors=cfg["merge_count"])
+        elif step == 3:
+            RUNTIME_STATE["progress"] = 60
+            RUNTIME_STATE["stage"] = cfg["tr"]["stage_orient"]
+            if cfg["split_enable"] or cfg["magnet_enable"]:
+                spec = MagnetSpec(diam_mm=cfg["magnet_diam_mm"])
+                if cfg["split_enable"]:
+                    st["parts"], sites = split_parts_with_plane(st["parts"], axis=cfg["split_axis"], spec=spec)
+                else:
+                    sites = find_interface_magnet_sites(st["parts"], spec)
+                if sites:
+                    st["parts"], st["neg_map"], _ = apply_magnet_holes(st["parts"], sites, spec, engine="auto")
+        elif step == 4:
+            RUNTIME_STATE["progress"] = 72
+            RUNTIME_STATE["stage"] = cfg["tr"]["stage_orient"]
+            if cfg["auto_orient"] != "off":
+                parts, rot_m, o_rep = optimize_parts_orientation(st["parts"], mode=cfg["auto_orient"])
+                shift = o_rep.get("shift") if o_rep else None
+                if st["neg_map"] and shift is not None:
+                    shift_arr = np.asarray(shift, dtype=np.float64)
+                    rot_neg = {}
+                    for pidx, cavs in st["neg_map"].items():
+                        rot_neg[pidx] = [
+                            PartMesh(
+                                name=c.name,
+                                vertices=(c.vertices.astype(np.float64) @ rot_m.T - shift_arr).astype(np.float32),
+                                triangles=c.triangles.copy(),
+                                tri_rgb=c.tri_rgb.copy(),
+                            )
+                            for c in cavs
+                        ]
+                    st["neg_map"] = rot_neg
+                st["parts"] = parts
+        elif step == 5:
+            RUNTIME_STATE["progress"] = 84
+            RUNTIME_STATE["stage"] = cfg["tr"]["stage_dfm"]
+            if cfg["print_check"]:
+                st["p_rep"] = analyze_printability(st["parts"], lang=cfg["lang"])
+        elif step == 6:
+            RUNTIME_STATE["progress"] = 90
+            RUNTIME_STATE["stage"] = cfg["tr"]["stage_write"]
+
+            def _wcb(f):
+                RUNTIME_STATE["progress"] = 85 + int(round(15.0 * f))
+
+            st["res"] = export_parts_to_3mf(
+                st["parts"],
+                st["out_path"],
+                slicer=cfg["slicer"],
+                carry_colors=cfg["carry_colors"],
+                negative_parts_map=st["neg_map"],
+                progress_cb=_wcb,
+                cancel_event=cancel_flag,
+                app_name="Blender-PDBPrint",
+            )
+            RUNTIME_STATE["progress"] = 100
+            return True
+
+        st["step"] += 1
+        return False
+
     def modal(self, context, event):
-        if event.type == "ESC" and RUNTIME_STATE["cancel_event"] is not None:
-            RUNTIME_STATE["cancel_event"].set()
+        if event.type == "ESC" and RUNTIME_STATE["cancel_flag"] is not None:
+            RUNTIME_STATE["cancel_flag"].set()
 
         if event.type != "TIMER":
             return {"PASS_THROUGH"}
 
         RUNTIME_STATE["elapsed"] = time.perf_counter() - self._t0
+        cfg = self._state["cfg"]
         wm = context.window_manager
+        try:
+            done = self._run_next_stage()
+        except InterruptedError:
+            wm.event_timer_remove(self._timer)
+            wm.progress_end()
+            RUNTIME_STATE["running"] = False
+            RUNTIME_STATE["status"] = cfg["tr"]["status_cancelled"]
+            self.report({"WARNING"}, RUNTIME_STATE["status"])
+            return {"CANCELLED"}
+        except Exception as exc:
+            wm.event_timer_remove(self._timer)
+            wm.progress_end()
+            RUNTIME_STATE["running"] = False
+            RUNTIME_STATE["status"] = cfg["tr"]["status_export_err"].format(err=str(exc))
+            self.report({"ERROR"}, RUNTIME_STATE["status"])
+            return {"CANCELLED"}
+
         wm.progress_update(RUNTIME_STATE["progress"])
         for area in getattr(context.screen, "areas", ()):
             if area.type == "VIEW_3D":
                 area.tag_redraw()
 
-        if self._thread.is_alive():
+        if not done:
             return {"RUNNING_MODAL"}
 
         wm.event_timer_remove(self._timer)
         wm.progress_end()
         RUNTIME_STATE["running"] = False
 
-        cfg = self._result["cfg"]
-        if self._result.get("cancelled"):
-            RUNTIME_STATE["status"] = cfg["tr"]["status_cancelled"]
-            self.report({"WARNING"}, RUNTIME_STATE["status"])
-            return {"CANCELLED"}
-        if self._result.get("error"):
-            RUNTIME_STATE["status"] = cfg["tr"]["status_export_err"].format(err=self._result["error"])
-            self.report({"ERROR"}, RUNTIME_STATE["status"])
-            return {"CANCELLED"}
-
-        out = self._result["out"]
-        summary = _format_dfm_summary(out.get("print_rep"))
+        summary = _format_dfm_summary(self._state.get("p_rep"))
         if summary:
             RUNTIME_STATE["last_report"] = summary
+        res = self._state["res"]
         msg = cfg["tr"]["status_export_ok"].format(
-            path=out["res"]["output_path"],
-            n_tris=out["res"]["n_tris"],
-            n_colors=out["res"]["n_colors"],
+            path=res["output_path"],
+            n_tris=res["n_tris"],
+            n_colors=res["n_colors"],
             elapsed=RUNTIME_STATE["elapsed"],
         )
         RUNTIME_STATE["status"] = msg
@@ -432,7 +533,7 @@ class PDBPRINT_OT_cancel(bpy.types.Operator):
     bl_label = "Cancel Export"
 
     def execute(self, context):
-        ev = RUNTIME_STATE.get("cancel_event")
+        ev = RUNTIME_STATE.get("cancel_flag")
         if ev is not None:
             ev.set()
         return {"FINISHED"}

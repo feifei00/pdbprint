@@ -12,7 +12,7 @@ ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BLENDER_ADDON_DIR = os.path.join(ROOT_DIR, "blender_addon", "pdbprint_blender")
 CORE_DIR = os.path.join(ROOT_DIR, "src", "core")
 DIST_DIR = os.path.join(ROOT_DIR, "dist")
-VERSION = "0.6.3"
+VERSION = "0.6.6"
 
 _EXT_LICENSE_TEXT = """GNU GENERAL PUBLIC LICENSE
 Version 3, 29 June 2007 (or any later version)
@@ -113,6 +113,12 @@ def build_blender_zip(version=VERSION):
             raise RuntimeError(f"ZIP verification failed, missing: {sorted(missing)}")
         if "core/update_check.py" in names:
             raise RuntimeError("Blender package must not include update_check.py")
+        for n in sorted(names):
+            if n.endswith(".py"):
+                src_txt = zf.read(n).decode("utf-8", errors="ignore")
+                for forbidden_mod in ("import threading", "import queue", "import urllib", "LEGACY_PALETTE_FILE"):
+                    if forbidden_mod in src_txt:
+                        raise RuntimeError(f"Blender package policy violation ({forbidden_mod}) in {n}")
 
     size_kb = os.path.getsize(out_zip) / 1024.0
     print(f"[build_blender_addon] Built & validated {out_zip} ({len(names)} files, {size_kb:.1f} KB)")
