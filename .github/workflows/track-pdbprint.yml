@@ -1,0 +1,37 @@
+name: Track PDBPrint Toolshed Stats
+
+on:
+  schedule:
+    - cron: "0 1 * * *"
+  workflow_dispatch: # 支持在 GitHub 页面手动点一下立即测试
+
+permissions:
+  contents: write
+
+jobs:
+  track:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: python -m pip install requests beautifulsoup4
+
+      - name: Fetch Toolshed downloads & version
+        run: python scripts/track_pdbprint_stats.py
+
+      - name: Commit metrics if changed
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add metrics/downloads_history.csv metrics/latest.json
+          git diff --staged --quiet || (
+            git commit -m "chore(metrics): update PDBPrint Toolshed stats" &&
+            git push
+          )
