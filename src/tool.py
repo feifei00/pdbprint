@@ -1,7 +1,9 @@
 """ChimeraX ToolInstance UI for PDBPrint Multi-Color 3D Print Studio (Native 3MF Engine)."""
 
+import gc
 import importlib.metadata
 import json
+import math
 import os
 import random
 import threading
@@ -36,6 +38,7 @@ from .cx_surface import (
     compute_ses_surface_staged,
     project_atom_colors_to_vertices,
 )
+from .export_3mf import export_parts_to_3mf
 from .i18n import I18N
 from .magnets import (
     MagnetSpec,
@@ -61,13 +64,18 @@ from .update_check import fetch_latest_release, should_auto_check
 
 _Signal = getattr(QtCore, "Signal", None) or QtCore.pyqtSignal
 
+# Memory-safety budgets (a 3.8 M-triangle surface already produced 11.4 M-element edge arrays -> NumPy OOM)
+MAX_SURFACE_TRIS = 2_000_000
+MAX_EXPORT_TRIS = 3_000_000
+_OOM_TAG = "__OOM__:"
+
 
 def _get_installed_cx_version():
     """Return installed ChimeraX-PDBPrint bundle version with safe fallback."""
     try:
         return importlib.metadata.version("ChimeraX-PDBPrint")
     except Exception:
-        return "0.6.6"
+        return "0.6.7"
 
 
 class _UpdateCheckWorker(QtCore.QThread):
@@ -124,6 +132,8 @@ class _ExportWorker(QtCore.QThread):
                 max_flat_mm=cfg["max_flat_mm"],
                 remove_cavities=cfg["remove_cavities"],
             )
+            self.parts = None
+            gc.collect()
             self._check_cancel()
 
             if cfg["carry_colors"] and (cfg["target_pal"] or cfg["max_c"]):
@@ -219,6 +229,9 @@ class _ExportWorker(QtCore.QThread):
             self.finished_ok.emit({"mode": "export", "res": res, "p_rep": p_rep, "mag_stats": mag_stats})
         except InterruptedError:
             self.cancelled.emit()
+        except MemoryError as exc:
+            gc.collect()
+            self.failed.emit(_OOM_TAG + str(exc))
         except Exception as exc:
             self.failed.emit(str(exc))
 
@@ -259,27 +272,42 @@ class _FuseSurfaceWorker(QtCore.QThread):
     def cancel(self):
         self.cancel_event.set()
 
+    def _build_surface(self, grid):
+        if self.engine == "gaussian":
+            return compute_gaussian_surface_staged(
+                self.xyz,
+                resolution=self.gauss_res,
+                grid_spacing=grid,
+                progress_cb=self.progress.emit,
+                cancel_event=self.cancel_event,
+            )
+        return compute_ses_surface_staged(
+            self.xyz,
+            self.radii,
+            probe_radius=self.probe,
+            grid_spacing=grid,
+            progress_cb=self.progress.emit,
+            cancel_event=self.cancel_event,
+        )
+
     def run(self):
         try:
-            if self.engine == "gaussian":
-                va, na, ta, used_grid = compute_gaussian_surface_staged(
-                    self.xyz,
-                    resolution=self.gauss_res,
-                    grid_spacing=self.grid,
-                    progress_cb=self.progress.emit,
-                    cancel_event=self.cancel_event,
-                )
-            else:
-                va, na, ta, used_grid = compute_ses_surface_staged(
-                    self.xyz,
-                    self.radii,
-                    probe_radius=self.probe,
-                    grid_spacing=self.grid,
-                    progress_cb=self.progress.emit,
-                    cancel_event=self.cancel_event,
-                )
-            if self.cancel_event.is_set():
-                raise InterruptedError("Operation cancelled")
+            grid = float(self.grid)
+            va = na = ta = None
+            used_grid = grid
+            for _attempt in range(4):
+                va, na, ta, used_grid = self._build_surface(grid)
+                if self.cancel_event.is_set():
+                    raise InterruptedError("Operation cancelled")
+                n_tris = int(len(ta))
+                if n_tris <= MAX_SURFACE_TRIS:
+                    break
+                # Triangle count scales ~ 1/grid^2: coarsen the grid and re-run (cheap C++ stage) until within budget
+                grid = max(float(used_grid), grid) * math.sqrt(n_tris / MAX_SURFACE_TRIS) * 1.08
+                va = na = ta = None
+                gc.collect()
+            if ta is None or len(ta) > int(MAX_SURFACE_TRIS * 1.5):
+                raise MemoryError("surface exceeds triangle budget")
 
             self.progress.emit(88, "stage_fuse_color")
             vc = project_atom_colors_to_vertices(
@@ -300,6 +328,9 @@ class _FuseSurfaceWorker(QtCore.QThread):
             })
         except InterruptedError:
             self.cancelled.emit()
+        except MemoryError as exc:
+            gc.collect()
+            self.failed.emit(_OOM_TAG + str(exc))
         except Exception as exc:
             self.failed.emit(str(exc))
 
@@ -904,7 +935,7 @@ class PDBPrintTool(ToolInstance):
         smooth_row = QtWidgets.QHBoxLayout()
         self.chk_smooth = QtWidgets.QCheckBox()
         self.spin_smooth_mm = QtWidgets.QDoubleSpinBox()
-        self.spin_smooth_mm.setRange(0.01, 1.00)
+        self.spin_smooth_mm.setRange(0.05, 1.00)
         self.spin_smooth_mm.setSingleStep(0.01)
         self.spin_smooth_mm.setDecimals(3)
         self.lbl_smooth_mm = QtWidgets.QLabel()
@@ -1406,7 +1437,7 @@ class PDBPrintTool(ToolInstance):
             self.spin_size_mm.setValue(float(p.get("export_size_mm", 120.0)))
             self.spin_scale.setValue(float(p.get("export_scale", 1.0)))
             self.chk_smooth.setChecked(bool(p.get("export_smooth", True)))
-            self.spin_smooth_mm.setValue(float(p.get("export_smooth_mm", 0.05)))
+            self.spin_smooth_mm.setValue(max(0.05, float(p.get("export_smooth_mm", 0.15))))
             self.chk_remove_cavities.setChecked(bool(p.get("export_remove_cavities", True)))
             self.chk_carry_colors.setChecked(bool(p.get("export_colors", True)))
             self.chk_merge_colors.setChecked(bool(p.get("export_merge", False)))
@@ -2083,7 +2114,14 @@ class PDBPrintTool(ToolInstance):
         self.btn_cancel_task.setEnabled(True)
         self.lbl_status.setText(self._tr("status_cancelled"))
 
+    def _humanize_error(self, err):
+        err = str(err)
+        if err.startswith(_OOM_TAG):
+            return self._tr("err_oom_hint")
+        return err
+
     def _on_fuse_failed(self, err):
+        err = self._humanize_error(err)
         self._pending_export_path = None
         self._fuse_worker = None
         self._set_busy(False)
@@ -2348,7 +2386,7 @@ class PDBPrintTool(ToolInstance):
         carry = bool(self.chk_carry_colors.isChecked())
         return {
             "smooth": bool(self.chk_smooth.isChecked()),
-            "max_flat_mm": float(self.spin_smooth_mm.value()),
+            "max_flat_mm": max(0.05, float(self.spin_smooth_mm.value())),
             "remove_cavities": bool(self.chk_remove_cavities.isChecked()),
             "carry_colors": carry,
             "target_pal": list(self.current_colors) if (carry and self.chk_snap_palette.isChecked()) else None,
@@ -2438,6 +2476,7 @@ class PDBPrintTool(ToolInstance):
         self.lbl_status.setText(self._tr("status_cancelled"))
 
     def _on_worker_failed(self, err):
+        err = self._humanize_error(err)
         self._set_busy(False)
         self.btn_cancel_task.setEnabled(True)
         self._worker = None
@@ -2567,7 +2606,20 @@ class PDBPrintTool(ToolInstance):
             self._set_busy(False)
             QtWidgets.QMessageBox.warning(self.tool_window.ui_area, self._tr("warn_title"), self._tr("warn_no_mesh"))
             return
+        if not self._check_tri_budget(parts):
+            return
         self._launch_worker("preview", parts, self._collect_worker_cfg())
+
+    def _check_tri_budget(self, parts):
+        total = int(sum(len(p.triangles) for p in parts))
+        if total <= MAX_EXPORT_TRIS:
+            return True
+        self._set_busy(False)
+        self._task_t0 = 0.0
+        msg = self._tr("warn_too_many_tris", n=total, cap=MAX_EXPORT_TRIS)
+        self.lbl_status.setText(msg)
+        QtWidgets.QMessageBox.warning(self.tool_window.ui_area, self._tr("warn_title"), msg)
+        return False
 
     def _start_export_after_extract(self, save_path):
         self._set_busy(True, cancellable=False, indeterminate=True, status_key="stage_extract")
@@ -2576,6 +2628,8 @@ class PDBPrintTool(ToolInstance):
             if not parts:
                 self._set_busy(False)
                 QtWidgets.QMessageBox.warning(self.tool_window.ui_area, self._tr("warn_title"), self._tr("warn_no_mesh"))
+                return
+            if not self._check_tri_budget(parts):
                 return
             self._launch_worker("export", parts, self._collect_worker_cfg(save_path=save_path))
         except Exception as e:

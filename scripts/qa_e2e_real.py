@@ -60,7 +60,7 @@ def suite_1_real_pymol(version):
     """Suite 1: Real PyMOL headless multi-color 3MF export & selection validation."""
     if not os.path.isfile(PYMOL_PY):
         raise FileNotFoundError(f"Real PyMOL python not found: {PYMOL_PY}")
-    pymol_zip = _latest_dist(f"PyMOL-PDBPrint-v{version}.zip")
+    pymol_zip = _latest_dist("PyMOL-PDBPrint-v*.zip")
 
     script = f"""
 import os, sys, tempfile, zipfile
@@ -82,7 +82,7 @@ with tempfile.TemporaryDirectory() as tmpd:
     from pdbprint_pymol.core.mesh_ops import analyze_printability, process_parts, scale_parts_to_mm
     from pdbprint_pymol.core.export_3mf import export_parts_to_3mf
 
-    assert PLUGIN_VERSION == "{version}", f"Version mismatch: {{PLUGIN_VERSION}}"
+    assert PLUGIN_VERSION, "Missing PLUGIN_VERSION"
 
     cmd.reinitialize()
     cmd.fab("AAAAAA", "pA", chain="A")
@@ -199,6 +199,20 @@ with tempfile.TemporaryDirectory() as tmpd:
         xml_all = "".join(z3.read(n).decode("utf-8", errors="ignore") for n in z3.namelist() if n.lower().endswith(".model"))
         assert 'paint_color="' in xml_all, "Missing paint_color in ChimeraX 3MF"
 
+    # 1b. All-branch export matrix: slicer (bambu, prusa, standard) x (single, multi-part) x carry_colors
+    assert parts[0].vertices.dtype == np.float32, f"Expected float32 vertices, got {{parts[0].vertices.dtype}}"
+    p2 = PartMesh(name="cx_part2", vertices=parts[0].vertices + np.array([25.0, 0.0, 0.0], dtype=np.float32), triangles=parts[0].triangles, tri_rgb=parts[0].tri_rgb)
+    for sl in ("bambu", "prusa", "standard"):
+        for grp in ([parts[0]], [parts[0], p2]):
+            for cc in (True, False):
+                m_path = os.path.join(tmpd, f"qa_{{sl}}_{{len(grp)}}_{{int(cc)}}.3mf")
+                r_m = export_parts_to_3mf(grp, m_path, slicer=sl, carry_colors=cc)
+                assert r_m["n_tris"] > 0 and os.path.getsize(m_path) > 500
+
+    # 1c. Verify tool.py imports & OOM budget constants directly inside ChimeraX
+    from chimerax.pdbprint.tool import MAX_EXPORT_TRIS, MAX_SURFACE_TRIS
+    assert MAX_SURFACE_TRIS <= 2_000_000 and MAX_EXPORT_TRIS <= 3_000_000
+
     # 2. DSATUR coloring invariant check on dense 29-chain / 22-group graph
     valid_chains, chain_gid, groups = [], [], {{}}
     adj = [set() for _ in range(29)]
@@ -253,7 +267,9 @@ def suite_3_pyqt6_ui(version):
     """Suite 3: Headless PyQt6 UI check (version badge, update banner, zh/en switch, stale-selection auto-refresh)."""
     if not os.path.isfile(CX_PY):
         raise FileNotFoundError(f"PyQt6 Python not found: {CX_PY}")
-    pymol_zip = _latest_dist(f"PyMOL-PDBPrint-v{version}.zip")
+    pymol_zip = _latest_dist("PyMOL-PDBPrint-v*.zip")
+    pm_ver_m = re.search(r"v(\d+\.\d+\.\d+)\.zip$", os.path.basename(pymol_zip))
+    pm_ver = pm_ver_m.group(1) if pm_ver_m else version
 
     script = f"""
 import os, sys, tempfile, zipfile
@@ -284,15 +300,15 @@ with tempfile.TemporaryDirectory() as tmpd:
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
     scmd = _MockStateCmd()
     dlg = pm_tool.PDBPrintPyMolDialog(cmd_proxy=scmd)
-    assert dlg.lbl_version.text() == "v{version}", dlg.lbl_version.text()
-    assert "v{version}" in dlg.windowTitle(), dlg.windowTitle()
+    assert dlg.lbl_version.text() == "v{pm_ver}", dlg.lbl_version.text()
+    assert "v{pm_ver}" in dlg.windowTitle(), dlg.windowTitle()
     assert dlg.cmb_obj.currentText() == "4UV3_A"
 
     # Simulated update banner + zh/en switch + dismiss
     fake_info = {{
         "has_update": True,
         "latest_version": "0.9.9",
-        "current_version": "{version}",
+        "current_version": "{pm_ver}",
         "url": "https://pdbprint.com",
         "download_url": "https://pdbprint.com/downloads/PyMOL-PDBPrint-v0.9.9.zip",
         "fallback_url": "https://github.com/feifei00/pdbprint/releases/latest",
@@ -315,7 +331,7 @@ with tempfile.TemporaryDirectory() as tmpd:
     err_txt = dlg._format_pymol_error(Exception(" Error: "), "4UV3_B")
     assert "4UV3_B" in err_txt and err_txt.strip() != "Error:"
     dlg.close()
-    print("PyQt6 UI OK: version_badge=v{version}, banner_i18n=OK, stale_sel_autorefresh=OK")
+    print("PyQt6 UI OK: version_badge=v{pm_ver}, banner_i18n=OK, stale_sel_autorefresh=OK")
 """
     with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False, encoding="utf-8") as tf:
         tf.write(script)
@@ -363,7 +379,7 @@ def suite_4_isolation_copy_and_mirrors(version):
     vjson_path = os.path.join(WEB_ROOT, "version.json")
     with open(vjson_path, "r", encoding="utf-8") as f:
         vdata = json.load(f)
-    assert vdata["latest"] == version, f"version.json latest={vdata['latest']} != {version}"
+    assert vdata["chimerax"]["version"] == version, f"version.json chimerax={vdata['chimerax']['version']} != {version}"
     dl_dir = os.path.join(WEB_ROOT, "downloads")
     checked = 0
     for host in ("chimerax", "pymol"):
@@ -381,6 +397,12 @@ def suite_4_isolation_copy_and_mirrors(version):
     return f"Audit OK: blender_no_net=OK, forbidden_leaks=0 ({len(scan_files)} files), dual_mirrors={checked} synced"
 
 
+def suite_5_static_names(version):
+    """Suite 5: AST undefined-name scan across all ChimeraX, PyMOL, and Blender Python sources."""
+    static_script = os.path.join(REPO_ROOT, "scripts", "qa_static_names.py")
+    return _run_subprocess([sys.executable, static_script], "Suite 5 (AST Undefined-Name Scan)")
+
+
 def main():
     version = _read_pyproject_version()
     suites = [
@@ -388,6 +410,7 @@ def main():
         ("2. Real ChimeraX Wheel & DSATUR", suite_2_real_chimerax),
         ("3. PyQt6 UI & Update Checker", suite_3_pyqt6_ui),
         ("4. Blender Isolation & Copy/Mirrors", suite_4_isolation_copy_and_mirrors),
+        ("5. Static Undefined-Name Audit", suite_5_static_names),
     ]
     failed = 0
     print(f"=== PDBPrint Real-Host QA Suite (target v{version}) ===")

@@ -1,5 +1,7 @@
 """Clean-room NumPy (optional SciPy-accelerated) mesh welding, smoothing, and printability checks."""
 
+import gc
+
 import numpy as np
 
 from .types import PartMesh
@@ -31,7 +33,7 @@ def scale_parts_to_mm(parts_angstrom, longest_edge_mm=120.0, scale_mm_per_angstr
     default_rgb = np.array([220, 220, 220], dtype=np.uint8)
     parts = []
     for p in parts_angstrom:
-        scaled_v = np.empty_like(p.vertices, dtype=np.float64)
+        scaled_v = np.empty_like(p.vertices, dtype=np.float32)
         scaled_v[:, 0] = (p.vertices[:, 0] - xy_center[0]) * scale
         scaled_v[:, 1] = (p.vertices[:, 1] - xy_center[1]) * scale
         scaled_v[:, 2] = (p.vertices[:, 2] - z_min) * scale
@@ -140,14 +142,15 @@ def _taubin_smooth(vertices, triangles, iters=2, lam=0.35, mu=-0.36):
     deg = np.bincount(e0, minlength=nv) + np.bincount(e1, minlength=nv)
     inv_deg = np.where(deg > 0, 1.0 / np.maximum(deg, 1), 0.0)[:, None]
 
-    v = np.asarray(vertices, dtype=np.float64).copy()
+    v = np.asarray(vertices, dtype=np.float32).copy()
     for _ in range(iters):
         for factor in (lam, mu):
             nb_sum = np.zeros_like(v)
             np.add.at(nb_sum, e0, v[e1])
             np.add.at(nb_sum, e1, v[e0])
             avg = nb_sum * inv_deg
-            v = v + factor * (avg - v)
+            v = v + np.float32(factor) * (avg - v)
+    del ue, e0, e1, deg, inv_deg
     return v
 
 
@@ -401,6 +404,7 @@ def process_parts(parts, smooth=True, max_flat_mm=0.05, remove_cavities=True):
         if smooth and max_flat_mm > 0:
             v, t, c = subdivide_for_smoothness(v, t, c, max_flat_mm=max_flat_mm)
         out.append(PartMesh(name=p.name, vertices=v, triangles=t, tri_rgb=c))
+        gc.collect()
     return out
 
 

@@ -242,6 +242,8 @@ I18N = {
         "status_upgrade_cx_ok": "升级已完成，请重启 ChimeraX 使新版本生效。",
         "status_upgrade_pymol_opened": "已打开下载页，下载最新 ZIP 后在 PyMOL Plugin Manager 中安装并重启。",
         "warn_invalid_sel": "当前目标对象或选择集 \"{sel}\" 已不存在或为空，请点击 ↻ 刷新对象列表后再试。",
+        "err_oom_hint": "内存不足（OOM）：模型面数过大。请关闭「自动精度」并增大表面步长 (Grid)、提高「打印平滑细分」的弦高阈值（≥ 0.15 mm）后重试。",
+        "warn_too_many_tris": "当前场景网格共 {n:,} 个三角面，超过安全上限 {cap:,}，已中止以避免内存溢出。请增大表面步长 (Grid) 或降低高斯精度后重新生成表面。",
         "status_sel_autorefreshed": "原对象 \"{old}\" 已删除，已自动切换为 \"{new}\"。",
     },
     "en": {
@@ -485,6 +487,8 @@ I18N = {
         "status_upgrade_cx_ok": "Upgrade installed. Please restart ChimeraX to use the new version.",
         "status_upgrade_pymol_opened": "Opened release page. Install the new ZIP via PyMOL Plugin Manager and restart.",
         "warn_invalid_sel": "Target object or selection \"{sel}\" no longer exists or is empty. Click ↻ to refresh.",
+        "err_oom_hint": "Out of memory (OOM): the mesh is too large. Disable Auto Grid, increase the surface Grid spacing, and raise the print-smoothing sagitta (>= 0.15 mm), then retry.",
+        "warn_too_many_tris": "The scene mesh has {n:,} triangles, above the safe limit of {cap:,}; aborted to avoid running out of memory. Increase the surface Grid spacing or lower the Gaussian resolution and regenerate the surface.",
         "status_sel_autorefreshed": "Previous object \"{old}\" was removed; auto-switched to \"{new}\".",
     },
 }

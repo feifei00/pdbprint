@@ -117,7 +117,7 @@ DEFAULT_UI_PREFS = {
     "export_size_mm": 120.0,
     "export_scale": 1.0,
     "export_smooth": True,
-    "export_smooth_mm": 0.05,
+    "export_smooth_mm": 0.15,
     "export_colors": True,
     "export_merge": False,
     "export_merge_count": 8,
