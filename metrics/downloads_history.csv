@@ -1,3 +1,4 @@
 timestamp_utc,total_downloads,delta_downloads,latest_version,version_changed,versions_seen
 2026-12-19 08:32:25,13,0,0.6.2,false,0.6.2|0.6.1|0.4.1
 2026-12-20 05:47:26,13,0,0.6.2,false,0.6.2|0.6.1|0.4.1
+2026-12-21 06:38:28,14,1,0.6.7,true,0.6.7|0.6.2|0.6.1|0.4.1
