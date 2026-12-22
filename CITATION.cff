@@ -1,0 +1,22 @@
+cff-version: 1.2.0
+title: "PDBPrint: Multi-Color Protein & Molecular 3D Printing Studio"
+message: "If you use PDBPrint in your research, teaching, or 3D-printed models, please cite this software using these metadata."
+type: software
+authors:
+  - family-names: "Shi"
+    given-names: "Yunjie"
+    email: "shiyunjie@gmail.com"
+version: "0.6.8"
+date-released: "2026-12-23"
+license: "MIT"
+url: "https://pdbprint.com"
+repository-code: "https://github.com/feifei00/pdbprint"
+keywords:
+  - 3D printing
+  - 3MF
+  - ChimeraX
+  - PyMOL
+  - Blender
+  - structural biology
+  - protein visualization
+  - multi-color 3D printing

@@ -56,3 +56,18 @@ If you use interface magnet holes and want direct CSG Boolean subtraction inside
 ## Privacy & Local Processing
 
 All geometry extraction, mesh cleaning, color quantization, orientation optimization, and `.3mf` archive creation run **100% locally and offline** on your computer. `ChimeraX-PDBPrint` never collects telemetry and never uploads atomic coordinates or user files automatically. The **"Upload & Instant Quote at pdbprint.com"** button simply opens `https://pdbprint.com` in your system web browser when explicitly clicked.
+
+## Citation
+
+If you use **PDBPrint** in your research, publications, or educational models, please cite it via the **Cite this repository** button on GitHub (`CITATION.cff`) or:
+
+```bibtex
+@software{shi_pdbprint_2026,
+  author  = {Shi, Yunjie},
+  title   = {{PDBPrint: Multi-Color Protein \& Molecular 3D Printing Studio}},
+  version = {0.6.8},
+  year    = {2026},
+  url     = {https://github.com/feifei00/pdbprint}
+}
+```
+
