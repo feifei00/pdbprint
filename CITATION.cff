@@ -7,6 +7,7 @@ authors:
     given-names: "Yunjie"
     email: "shiyunjie@gmail.com"
 version: "0.6.8"
+doi: "10.5281/zenodo.25538889"
 date-released: "2026-12-23"
 license: "MIT"
 url: "https://pdbprint.com"

@@ -59,6 +59,8 @@ All geometry extraction, mesh cleaning, color quantization, orientation optimiza
 
 ## Citation
 
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25538889.svg)](https://doi.org/10.5281/zenodo.25538889)
+
 If you use **PDBPrint** in your research, publications, or educational models, please cite it via the **Cite this repository** button on GitHub (`CITATION.cff`) or:
 
 ```bibtex
@@ -67,7 +69,8 @@ If you use **PDBPrint** in your research, publications, or educational models, p
   title   = {{PDBPrint: Multi-Color Protein \& Molecular 3D Printing Studio}},
   version = {0.6.8},
   year    = {2026},
-  url     = {https://github.com/feifei00/pdbprint}
+  doi     = {10.5281/zenodo.25538889},
+  url     = {https://doi.org/10.5281/zenodo.25538889}
 }
 ```
 
