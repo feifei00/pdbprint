@@ -2,6 +2,7 @@
 
 import glob
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -12,7 +13,7 @@ ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BLENDER_ADDON_DIR = os.path.join(ROOT_DIR, "blender_addon", "pdbprint_blender")
 CORE_DIR = os.path.join(ROOT_DIR, "src", "core")
 DIST_DIR = os.path.join(ROOT_DIR, "dist")
-VERSION = "0.6.6"
+VERSION = "0.6.8"
 
 _EXT_LICENSE_TEXT = """GNU GENERAL PUBLIC LICENSE
 Version 3, 29 June 2007 (or any later version)
@@ -43,7 +44,10 @@ def _find_blender_exe():
     return shutil.which("blender")
 
 
-def _copy_clean_tree(src_dir, dst_dir, exclude_files=None):
+_OPT_DEP_RE = re.compile(r"^(\s*)(?:import\s+(?:scipy|manifold3d)\b|from\s+(?:scipy|manifold3d)(?:\.[\w.]+)?\s+import\b).*$")
+
+
+def _copy_clean_tree(src_dir, dst_dir, exclude_files=None, strip_optional_deps=False):
     excluded = set(exclude_files or ())
     for dirpath, dirnames, filenames in os.walk(src_dir):
         dirnames[:] = [d for d in sorted(dirnames) if d not in ("__pycache__", ".git", ".pytest_cache")]
@@ -53,7 +57,19 @@ def _copy_clean_tree(src_dir, dst_dir, exclude_files=None):
         for fname in sorted(filenames):
             if fname.endswith((".pyc", ".pyo")) or fname in excluded:
                 continue
-            shutil.copy2(os.path.join(dirpath, fname), os.path.join(target_dir, fname))
+            src_fp = os.path.join(dirpath, fname)
+            dst_fp = os.path.join(target_dir, fname)
+            if strip_optional_deps and fname.endswith(".py"):
+                with open(src_fp, "r", encoding="utf-8") as f:
+                    lines = f.readlines()
+                out_lines = [
+                    _OPT_DEP_RE.sub(r'\1raise ImportError("Pure-NumPy Blender build")', ln)
+                    for ln in lines
+                ]
+                with open(dst_fp, "w", encoding="utf-8") as f:
+                    f.writelines(out_lines)
+            else:
+                shutil.copy2(src_fp, dst_fp)
 
 
 def build_blender_zip(version=VERSION):
@@ -68,7 +84,12 @@ def build_blender_zip(version=VERSION):
     stage = tempfile.mkdtemp(prefix="pdbprint_bl_stage_")
     try:
         _copy_clean_tree(BLENDER_ADDON_DIR, stage)
-        _copy_clean_tree(CORE_DIR, os.path.join(stage, "core"), exclude_files={"update_check.py"})
+        _copy_clean_tree(
+            CORE_DIR,
+            os.path.join(stage, "core"),
+            exclude_files={"update_check.py", "voxel_surface.py", "wrl_parser.py"},
+            strip_optional_deps=True,
+        )
         with open(os.path.join(stage, "LICENSE"), "w", encoding="utf-8") as f:
             f.write(_EXT_LICENSE_TEXT)
 
@@ -116,7 +137,17 @@ def build_blender_zip(version=VERSION):
         for n in sorted(names):
             if n.endswith(".py"):
                 src_txt = zf.read(n).decode("utf-8", errors="ignore")
-                for forbidden_mod in ("import threading", "import queue", "import urllib", "LEGACY_PALETTE_FILE"):
+                for forbidden_mod in (
+                    "import threading",
+                    "import queue",
+                    "import urllib",
+                    "import scipy",
+                    "from scipy",
+                    "import manifold3d",
+                    "from manifold3d",
+                    "open_cloud",
+                    "LEGACY_PALETTE_FILE",
+                ):
                     if forbidden_mod in src_txt:
                         raise RuntimeError(f"Blender package policy violation ({forbidden_mod}) in {n}")
 

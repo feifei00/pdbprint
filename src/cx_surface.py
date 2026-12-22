@@ -281,7 +281,8 @@ def compute_gaussian_surface_staged(
     _prog(50, "stage_fuse_contour")
     m = grid.full_matrix()
     mxyz, _ = interpolate_volume_data(coords, grid.xyz_to_ijk_transform, m)
-    level = 0.5 * float(np.min(mxyz)) if len(mxyz) > 0 else 0.0
+    # 0.28 * min(mxyz) slightly inflates the Gaussian isosurface to fill sponge-like micro-holes at 3 Å without blurring.
+    level = 0.28 * float(np.min(mxyz)) if len(mxyz) > 0 else 0.0
     if not math.isfinite(level) or level <= 0.0:
         level = max(0.5 * float(np.max(m)), 1e-4)
     va, ta, na = contour_surface(m, level, cap_faces=True, calculate_normals=True)

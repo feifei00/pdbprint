@@ -75,7 +75,7 @@ def _get_installed_cx_version():
     try:
         return importlib.metadata.version("ChimeraX-PDBPrint")
     except Exception:
-        return "0.6.7"
+        return "0.6.8"
 
 
 class _UpdateCheckWorker(QtCore.QThread):
@@ -356,6 +356,7 @@ class PDBPrintTool(ToolInstance):
         self._last_stats_mode = None
         self._last_group_view = None
         self._current_chain_hex = {}
+        self._declined_sym_models = set()
         self._inline_colors = {
             "hbond": "#EFECE6",
             "disulfide": "#FACC15",
@@ -579,6 +580,16 @@ class PDBPrintTool(ToolInstance):
         btn_row.addWidget(self.btn_shuffle, 1)
         btn_row.addWidget(self.btn_scan_groups, 1)
         sv.addLayout(btn_row)
+        self.btn_expand_sym = QtWidgets.QPushButton()
+        self.btn_expand_sym.setMinimumHeight(30)
+        self.btn_expand_sym.setStyleSheet(
+            "QPushButton { background-color:#FEF3C7; color:#92400E; border:1px solid #F59E0B; "
+            "border-radius:5px; font-weight:600; padding:4px 8px; } "
+            "QPushButton:hover { background-color:#FDE68A; }"
+        )
+        self.btn_expand_sym.setVisible(False)
+        self.btn_expand_sym.clicked.connect(self._expand_sym_clicked)
+        sv.addWidget(self.btn_expand_sym)
         left_col.addWidget(self.box_strat)
 
         # Left Column: Step 2 Manual Override
@@ -608,7 +619,7 @@ class PDBPrintTool(ToolInstance):
         eng_row = QtWidgets.QHBoxLayout()
         self.lbl_surf_engine = QtWidgets.QLabel()
         self.combo_surf_engine = QtWidgets.QComboBox()
-        for val in ("gaussian", "ses"):
+        for val in ("ses", "gaussian"):
             self.combo_surf_engine.addItem("", val)
         self.combo_surf_engine.currentIndexChanged.connect(self._update_surface_controls)
         eng_row.addWidget(self.lbl_surf_engine)
@@ -617,7 +628,7 @@ class PDBPrintTool(ToolInstance):
 
         fuse_params = QtWidgets.QHBoxLayout()
         self.spin_gauss_res = QtWidgets.QDoubleSpinBox()
-        self.spin_gauss_res.setRange(1.8, 8.0)
+        self.spin_gauss_res.setRange(1.0, 8.0)
         self.spin_gauss_res.setSingleStep(0.2)
         self.spin_probe = QtWidgets.QDoubleSpinBox()
         self.spin_probe.setRange(1.0, 5.0)
@@ -649,6 +660,18 @@ class PDBPrintTool(ToolInstance):
         self.chk_auto_reproject = QtWidgets.QCheckBox()
         fuse_v.addWidget(self.chk_clean_lig)
         fuse_v.addWidget(self.chk_auto_reproject)
+
+        self.lbl_surf_hint = QtWidgets.QLabel()
+        self.lbl_surf_hint.setWordWrap(True)
+        self.lbl_surf_hint.setStyleSheet(
+            "background:#F1F5F9; color:#475569; border-radius:4px; padding:4px 8px; font-size:11px;"
+        )
+        self.lbl_surf_hint.setVisible(False)
+        fuse_v.addWidget(self.lbl_surf_hint)
+
+        self.spin_grid.valueChanged.connect(self._update_surf_hint)
+        self.spin_gauss_res.valueChanged.connect(self._update_surf_hint)
+        self.spin_probe.valueChanged.connect(self._update_surf_hint)
 
         fuse_btns = QtWidgets.QHBoxLayout()
         self.btn_fuse = QtWidgets.QPushButton()
@@ -1060,13 +1083,65 @@ class PDBPrintTool(ToolInstance):
         status_row.addWidget(self.chk_auto_update)
         root_layout.addLayout(status_row)
 
+    def _estimate_surf_cost(self, struct_obj, engine, grid, gauss_res, probe, auto_grid):
+        from .cx_surface import compute_auto_grid_spacing
+        atoms = getattr(struct_obj, "atoms", None)
+        if atoms is None or len(atoms) == 0:
+            return grid, 0.0, grid
+        coords = np.asarray(atoms.scene_coords, dtype=np.float32)
+        span = np.maximum(coords.max(axis=0) - coords.min(axis=0), 1.0)
+        pad = 2.0 * float(probe) + 4.0 if engine == "ses" else 3.0 * float(gauss_res) + 4.0
+        target_mm = float(self.spin_size_mm.value()) if self.radio_longest_edge.isChecked() else 120.0
+        scale_val = float(self.spin_scale.value()) if not self.radio_longest_edge.isChecked() else None
+        rec_grid = compute_auto_grid_spacing(
+            coords, target_longest_mm=target_mm, scale_mm_per_angstrom=scale_val, engine=engine, resolution=gauss_res
+        )
+        eff_grid = rec_grid if auto_grid else max(0.20, float(grid))
+        dims = (span + 2.0 * pad) / eff_grid
+        mvox = float(dims[0] * dims[1] * dims[2]) / 1e6
+        if mvox > 35.0:
+            vol_a3 = float((span[0] + 2.0 * pad) * (span[1] + 2.0 * pad) * (span[2] + 2.0 * pad))
+            safe_g = round((vol_a3 / 35_000_000.0) ** (1.0 / 3.0), 2)
+            rec_grid = max(rec_grid, safe_g)
+        return eff_grid, mvox, round(rec_grid, 2)
+
+    def _update_surf_hint(self):
+        if self._loading_prefs:
+            return
+        structs = all_atomic_structures(self.session)
+        if not structs:
+            self.lbl_surf_hint.setVisible(False)
+            return
+        engine = self.combo_surf_engine.currentData() or "ses"
+        eff_grid, mvox, rec_grid = self._estimate_surf_cost(
+            structs[0],
+            engine,
+            round(self.spin_grid.value(), 2),
+            round(self.spin_gauss_res.value(), 2),
+            round(self.spin_probe.value(), 2),
+            self.chk_auto_grid.isChecked(),
+        )
+        if not self.chk_auto_grid.isChecked() and mvox > 25.0:
+            self.lbl_surf_hint.setStyleSheet(
+                "background:#FEF3C7; color:#92400E; border:1px solid #F59E0B; "
+                "border-radius:4px; padding:4px 8px; font-size:11px; font-weight:600;"
+            )
+            self.lbl_surf_hint.setText(self._tr("surf_hint_warn", grid=eff_grid, mvox=mvox, rec=rec_grid))
+        else:
+            self.lbl_surf_hint.setStyleSheet(
+                "background:#F1F5F9; color:#475569; border-radius:4px; padding:4px 8px; font-size:11px;"
+            )
+            self.lbl_surf_hint.setText(self._tr("surf_hint_ready", eff=eff_grid, mvox=mvox))
+        self.lbl_surf_hint.setVisible(True)
+
     def _update_surface_controls(self):
-        is_gauss = (self.combo_surf_engine.currentData() or "gaussian") == "gaussian"
+        is_gauss = (self.combo_surf_engine.currentData() or "ses") == "gaussian"
         self.lbl_gauss_res.setVisible(is_gauss)
         self.spin_gauss_res.setVisible(is_gauss)
         self.lbl_probe.setVisible(not is_gauss)
         self.spin_probe.setVisible(not is_gauss)
         self.spin_grid.setEnabled(not self.chk_auto_grid.isChecked())
+        self._update_surf_hint()
 
     def _update_export_controls(self):
         by_edge = self.radio_longest_edge.isChecked()
@@ -1146,8 +1221,10 @@ class PDBPrintTool(ToolInstance):
 
         self.lbl_surf_engine.setText(self._tr("lbl_surf_engine"))
         self.combo_surf_engine.blockSignals(True)
-        for i, sk in enumerate(("surf_eng_gaussian", "surf_eng_ses")):
-            self.combo_surf_engine.setItemText(i, self._tr(sk))
+        for i in range(self.combo_surf_engine.count()):
+            val = self.combo_surf_engine.itemData(i)
+            if val:
+                self.combo_surf_engine.setItemText(i, self._tr(f"surf_eng_{val}"))
         self.combo_surf_engine.blockSignals(False)
         self.lbl_gauss_res.setText(self._tr("lbl_gauss_res"))
         self.lbl_probe.setText(self._tr("lbl_probe"))
@@ -1348,6 +1425,8 @@ class PDBPrintTool(ToolInstance):
         if not self._loading_prefs:
             self.spin_merge_count.setValue(len(self.current_colors))
         self._persist_current_state()
+        if not self._loading_prefs and self._current_chain_hex and all_atomic_structures(self.session):
+            self._apply_colors(shuffle=False)
 
     def _restore_state_from_prefs(self):
         self._loading_prefs = True
@@ -1371,7 +1450,7 @@ class PDBPrintTool(ToolInstance):
             if strat_idx >= 0:
                 self.combo_strategy.setCurrentIndex(strat_idx)
 
-            se_idx = self.combo_surf_engine.findData(p.get("surf_engine", "gaussian"))
+            se_idx = self.combo_surf_engine.findData(p.get("surf_engine", "ses"))
             if se_idx >= 0:
                 self.combo_surf_engine.setCurrentIndex(se_idx)
             self.spin_gauss_res.setValue(float(p.get("gauss_res", 3.0)))
@@ -1471,7 +1550,7 @@ class PDBPrintTool(ToolInstance):
             "color_count": int(self.spin_count.value()),
             "contact_dist": round(float(self.spin_dist.value()), 2),
             "strategy": self.combo_strategy.currentData() or "strict_neighbor_entity",
-            "surf_engine": self.combo_surf_engine.currentData() or "gaussian",
+            "surf_engine": self.combo_surf_engine.currentData() or "ses",
             "gauss_res": round(float(self.spin_gauss_res.value()), 2),
             "probe": round(float(self.spin_probe.value()), 2),
             "grid": round(float(self.spin_grid.value()), 2),
@@ -1887,6 +1966,121 @@ class PDBPrintTool(ToolInstance):
             self._tr("status_manual_reproj" if reproj else "status_manual", cids=",".join(cids), hex=hex_c)
         )
 
+    @staticmethod
+    def _detect_expandable_assembly(struct_obj, n_valid_chains):
+        meta = getattr(struct_obj, "metadata", None)
+        if not isinstance(meta, dict):
+            return None
+        hdr = meta.get("pdbx_struct_assembly")
+        data = meta.get("pdbx_struct_assembly data")
+        if not hdr or not data or len(hdr) < 2:
+            return None
+        cols = list(hdr[1:])
+        n_cols = len(cols)
+        if n_cols == 0:
+            return None
+        try:
+            idx_id = cols.index("id")
+            idx_cnt = cols.index("oligomeric_count")
+        except ValueError:
+            return None
+        idx_det = cols.index("details") if "details" in cols else -1
+        best = None
+        for i in range(0, len(data) - n_cols + 1, n_cols):
+            row = data[i : i + n_cols]
+            try:
+                cnt = int(row[idx_cnt])
+            except (TypeError, ValueError):
+                continue
+            if cnt > max(n_valid_chains, 1) and (n_valid_chains <= 2 or cnt >= 4 * n_valid_chains):
+                asm_id = str(row[idx_id])
+                details = str(row[idx_det]) if idx_det >= 0 else "assembly"
+                if "crystal" in details.lower():
+                    continue
+                if best is None or cnt > best[2]:
+                    best = (asm_id, details, cnt)
+        return best
+
+    def _refresh_sym_button(self, struct_obj, n_valid_chains):
+        info = self._detect_expandable_assembly(struct_obj, n_valid_chains)
+        if info is None:
+            self.btn_expand_sym.setVisible(False)
+            return None
+        asm_id, _, cnt = info
+        self.btn_expand_sym.setText(self._tr("btn_expand_sym_fmt", asm_id=asm_id, count=cnt))
+        self.btn_expand_sym.setVisible(True)
+        return info
+
+    def _perform_expand_assembly(self, struct_obj, asm_id):
+        # Close any graphical sym-clone models (e.g. "1lp3 assembly 1") before expanding real copies
+        clone_prefix = f"{struct_obj.name} assembly"
+        old_clones = [
+            m for m in self.session.models.list()
+            if len(m.id) == 1 and m.id != struct_obj.id and (m.name or "").startswith(clone_prefix)
+        ]
+        if old_clones:
+            self.session.models.close(old_clones)
+        before_ids = {m.id for m in self.session.models.list()}
+        run(self.session, f"sym #{struct_obj.id_string} assembly {asm_id} copies true", log=False)
+        new_roots = [m for m in self.session.models.list() if m.id not in before_ids and len(m.id) == 1]
+        if new_roots:
+            sym_root = new_roots[-1]
+            run(self.session, f"combine #{sym_root.id_string} close true", log=False)
+            self.session.models.close([struct_obj])
+        self.btn_expand_sym.setVisible(False)
+        structs = all_atomic_structures(self.session)
+        if structs:
+            new_s = structs[0]
+            self.lbl_status.setText(self._tr("status_sym_expanded", asm_id=asm_id, n_chains=len(new_s.chains)))
+            return new_s, True
+        return struct_obj, False
+
+    def _expand_sym_clicked(self):
+        structs = all_atomic_structures(self.session)
+        if not structs:
+            return
+        struct_obj = structs[0]
+        analysis = analyze_structure_chains(struct_obj, contact_dist=float(self.spin_dist.value()))
+        info = self._detect_expandable_assembly(struct_obj, len(analysis[0]))
+        if info is None:
+            self.btn_expand_sym.setVisible(False)
+            return
+        new_s, expanded = self._perform_expand_assembly(struct_obj, info[0])
+        if expanded:
+            self._apply_colors(shuffle=False)
+
+    def _maybe_expand_assembly(self, struct_obj, n_valid_chains):
+        info = self._refresh_sym_button(struct_obj, n_valid_chains)
+        if info is None:
+            return struct_obj, False
+        key = (struct_obj.id_string, struct_obj.name)
+        clone_prefix = f"{struct_obj.name} assembly"
+        has_graphical_clone = any(
+            len(m.id) == 1 and m.id != struct_obj.id and (m.name or "").startswith(clone_prefix)
+            for m in self.session.models.list()
+        )
+        if key in self._declined_sym_models and not has_graphical_clone:
+            return struct_obj, False
+        asm_id, details, cnt = info
+        ans = QtWidgets.QMessageBox.question(
+            self.tool_window.ui_area,
+            self._tr("title_sym_expand"),
+            self._tr(
+                "msg_sym_expand",
+                name=struct_obj.name,
+                n_chains=n_valid_chains,
+                asm_id=asm_id,
+                details=details,
+                count=cnt,
+            ),
+            QtWidgets.QMessageBox.StandardButton.Yes | QtWidgets.QMessageBox.StandardButton.No,
+            QtWidgets.QMessageBox.StandardButton.Yes,
+        )
+        if ans != QtWidgets.QMessageBox.StandardButton.Yes:
+            self._declined_sym_models.add(key)
+            return struct_obj, False
+        return self._perform_expand_assembly(struct_obj, asm_id)
+
     def _scan_groups_only(self):
         structs = all_atomic_structures(self.session)
         if not structs:
@@ -1894,6 +2088,9 @@ class PDBPrintTool(ToolInstance):
             return
         struct_obj = structs[0]
         valid_chains, _, _, groups = analyze_structure_chains(struct_obj, contact_dist=float(self.spin_dist.value()))
+        struct_obj, expanded = self._maybe_expand_assembly(struct_obj, len(valid_chains))
+        if expanded:
+            valid_chains, _, _, groups = analyze_structure_chains(struct_obj, contact_dist=float(self.spin_dist.value()))
         if not valid_chains:
             self.lbl_status.setText(self._tr("warn_no_chains"))
             return
@@ -1929,6 +2126,11 @@ class PDBPrintTool(ToolInstance):
 
         from .coloring import assign_homology_colors
         analysis = analyze_structure_chains(struct_obj, contact_dist=float(self.spin_dist.value()))
+        if not shuffle:
+            struct_obj, expanded = self._maybe_expand_assembly(struct_obj, len(analysis[0]))
+            if expanded:
+                mid = struct_obj.id_string
+                analysis = analyze_structure_chains(struct_obj, contact_dist=float(self.spin_dist.value()))
         chain_hex, (valid_chains, groups) = assign_homology_colors(
             analysis,
             self.current_colors,
@@ -1970,11 +2172,33 @@ class PDBPrintTool(ToolInstance):
 
         struct_obj = structs[0]
         mid = struct_obj.id_string
-        engine = self.combo_surf_engine.currentData() or "gaussian"
+        engine = self.combo_surf_engine.currentData() or "ses"
         gauss_res = round(self.spin_gauss_res.value(), 2)
         probe = round(self.spin_probe.value(), 2)
         grid = round(self.spin_grid.value(), 2)
         zone_dist = round(self.spin_zone.value(), 1)
+
+        if not self.chk_auto_grid.isChecked():
+            eff_g, mvox, rec_g = self._estimate_surf_cost(struct_obj, engine, grid, gauss_res, probe, False)
+            if mvox > 40.0:
+                ans = QtWidgets.QMessageBox.question(
+                    self.tool_window.ui_area,
+                    self._tr("title_surf_preflight"),
+                    self._tr(
+                        "msg_surf_preflight",
+                        grid=eff_g,
+                        name=struct_obj.name,
+                        n_atoms=len(struct_obj.atoms),
+                        mvox=mvox,
+                        rec=rec_g,
+                    ),
+                    QtWidgets.QMessageBox.StandardButton.Yes | QtWidgets.QMessageBox.StandardButton.No,
+                    QtWidgets.QMessageBox.StandardButton.Yes,
+                )
+                if ans != QtWidgets.QMessageBox.StandardButton.Yes:
+                    return False
+                grid = rec_g
+                self.spin_grid.setValue(rec_g)
 
         if self._task_t0 <= 0:
             self._task_t0 = time.perf_counter()
@@ -2097,11 +2321,25 @@ class PDBPrintTool(ToolInstance):
             return
 
         self._set_busy(False)
+        n_tris = len(ta)
+        if n_tris > 1_200_000:
+            self.lbl_surf_hint.setStyleSheet(
+                "background:#FEF3C7; color:#92400E; border:1px solid #F59E0B; "
+                "border-radius:4px; padding:4px 8px; font-size:11px; font-weight:600;"
+            )
+            self.lbl_surf_hint.setText(self._tr("surf_hint_built_heavy", n_tris=n_tris, grid=used_grid, elapsed=elapsed))
+        else:
+            self.lbl_surf_hint.setStyleSheet(
+                "background:#DCFCE7; color:#166534; border:1px solid #86EFAC; "
+                "border-radius:4px; padding:4px 8px; font-size:11px; font-weight:600;"
+            )
+            self.lbl_surf_hint.setText(self._tr("surf_hint_built_ok", n_tris=n_tris, grid=used_grid, elapsed=elapsed))
+        self.lbl_surf_hint.setVisible(True)
         self.lbl_status.setText(
             self._tr(
                 "status_fuse_ok",
                 surf_id=surf.id_string,
-                n_tris=len(ta),
+                n_tris=n_tris,
                 grid=used_grid,
                 elapsed=elapsed,
             )

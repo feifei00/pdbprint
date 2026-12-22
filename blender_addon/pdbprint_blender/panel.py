@@ -68,8 +68,6 @@ class PDBPRINT_PT_studio(bpy.types.Panel):
         col.scale_y = 1.35
         col.operator("pdbprint.export_3mf", text="导出原生多色 .3mf" if zh else "Export Native Multi-Color .3mf", icon="EXPORT")
 
-        layout.operator("pdbprint.open_cloud", text="☁ 前往 pdbprint.com 云端报价" if zh else "☁ Upload & Quote at pdbprint.com", icon="URL")
-
         if RUNTIME_STATE["running"]:
             prog_box = layout.box()
             prog_box.label(

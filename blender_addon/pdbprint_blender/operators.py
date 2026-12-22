@@ -539,19 +539,9 @@ class PDBPRINT_OT_cancel(bpy.types.Operator):
         return {"FINISHED"}
 
 
-class PDBPRINT_OT_open_cloud(bpy.types.Operator):
-    bl_idname = "pdbprint.open_cloud"
-    bl_label = "Upload & Instant Quote at pdbprint.com"
-
-    def execute(self, context):
-        bpy.ops.wm.url_open(url="https://pdbprint.com")
-        return {"FINISHED"}
-
-
 CLASSES = (
     PDBPrintSceneProperties,
     PDBPRINT_OT_inspect_mesh,
     PDBPRINT_OT_export_3mf,
     PDBPRINT_OT_cancel,
-    PDBPRINT_OT_open_cloud,
 )

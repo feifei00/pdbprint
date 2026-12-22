@@ -72,7 +72,7 @@ DEFAULT_UI_PREFS = {
     "color_count": 8,
     "contact_dist": 7.0,
     "strategy": "strict_neighbor_entity",
-    "surf_engine": "gaussian",
+    "surf_engine": "ses",
     "gauss_res": 3.0,
     "probe": 1.4,
     "grid": 0.65,
