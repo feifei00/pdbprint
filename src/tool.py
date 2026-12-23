@@ -75,7 +75,7 @@ def _get_installed_cx_version():
     try:
         return importlib.metadata.version("ChimeraX-PDBPrint")
     except Exception:
-        return "0.6.8"
+        return "0.6.9"
 
 
 class _UpdateCheckWorker(QtCore.QThread):

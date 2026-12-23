@@ -7,16 +7,24 @@ import numpy as np
 from .types import PartMesh
 
 
-def _candidate_up_vectors():
-    """Return 26 unit vectors (6 cardinal + 12 edge-bisectors + 8 corner diagonals)."""
+def _candidate_up_vectors(n_samples=162):
+    """Return unit vectors combining the 6 cardinal axes and a Fibonacci sphere."""
     dirs = []
-    for x in (-1.0, 0.0, 1.0):
-        for y in (-1.0, 0.0, 1.0):
-            for z in (-1.0, 0.0, 1.0):
-                if x == 0.0 and y == 0.0 and z == 0.0:
-                    continue
-                v = np.array([x, y, z], dtype=np.float64)
-                dirs.append(v / np.linalg.norm(v))
+    # 6 cardinal axes
+    for ax in (
+        (1.0, 0.0, 0.0), (-1.0, 0.0, 0.0),
+        (0.0, 1.0, 0.0), (0.0, -1.0, 0.0),
+        (0.0, 0.0, 1.0), (0.0, 0.0, -1.0),
+    ):
+        dirs.append(np.array(ax, dtype=np.float64))
+    # Uniform Fibonacci sphere covering tilted orientations (~14 deg spacing)
+    golden_angle = math.pi * (3.0 - math.sqrt(5.0))
+    for i in range(n_samples):
+        y = 1.0 - (2.0 * (i + 0.5) / float(n_samples))
+        r = math.sqrt(max(0.0, 1.0 - y * y))
+        theta = golden_angle * i
+        v = np.array([math.cos(theta) * r, y, math.sin(theta) * r], dtype=np.float64)
+        dirs.append(v / np.linalg.norm(v))
     return dirs
 
 
@@ -102,26 +110,31 @@ def _sample_geometry(parts, max_tris=40000):
 
 
 def _score_direction(sample, R, mode, layer_height_mm, sin_overhang):
-    """Score a rotation matrix R (points @ R.T)."""
-    z0 = sample["v0"] @ R[:, 2]
-    z1 = sample["v1"] @ R[:, 2]
-    z2 = sample["v2"] @ R[:, 2]
+    """Score a rotation matrix R applied as `points @ R.T` (Z axis is row `R[2, :]`)."""
+    z_dir = R[2, :]
+    z0 = sample["v0"] @ z_dir
+    z1 = sample["v1"] @ z_dir
+    z2 = sample["v2"] @ z_dir
     tri_zmin = np.minimum(np.minimum(z0, z1), z2)
     tri_zmax = np.maximum(np.maximum(z0, z1), z2)
     z_base = float(tri_zmin.min())
     z_top = float(tri_zmax.max())
     height = max(layer_height_mm, z_top - z_base)
 
-    nz = sample["normals"] @ R[:, 2]
+    nz = sample["normals"] @ z_dir
+    zc = (z0 + z1 + z2) / 3.0
     overhang_mask = (nz < -sin_overhang) & ((tri_zmin - z_base) > 0.4)
-    support_area = float(sample["areas"][overhang_mask].sum())
+    ov_areas = sample["areas"][overhang_mask]
+    support_area = float(ov_areas.sum())
+    # True support filament volume scales with overhang area * distance to build plate.
+    support_vol = float((ov_areas * np.maximum(0.0, zc[overhang_mask] - z_base)).sum())
 
     if mode == "min_support":
-        return (support_area, height)
+        return (support_vol, support_area, height)
 
     n_colors = sample["num_colors"]
     if n_colors <= 1:
-        return (height, support_area)
+        return (support_vol, height, support_area)
 
     eff_lh = max(float(layer_height_mm), height / 1200.0)
     n_layers = int(math.ceil(height / eff_lh)) + 1
@@ -135,7 +148,10 @@ def _score_direction(sample, R, mode, layer_height_mm, sin_overhang):
     active = np.cumsum(diff[:, :n_layers], axis=1) > 0
     colors_per_layer = active.sum(axis=0)
     tool_changes = int(np.maximum(0, colors_per_layer - 1).sum())
-    return (float(tool_changes), support_area, height)
+    # Weighted print-time proxy (seconds): ~60s per AMS toolchange (purge+swap+tower)
+    # + support volume penalty (~0.06s per mm³ of dense/sparse column proxy) + height travel.
+    est_time_s = float(tool_changes) * 60.0 + support_vol * 0.06 + height * 12.0
+    return (est_time_s, float(tool_changes), support_vol)
 
 
 def optimize_parts_orientation(parts, mode="min_toolchanges", layer_height_mm=0.20, overhang_deg=45.0):

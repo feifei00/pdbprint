@@ -6,7 +6,7 @@ authors:
   - family-names: "Shi"
     given-names: "Yunjie"
     email: "shiyunjie@gmail.com"
-version: "0.6.8"
+version: "0.6.9"
 doi: "10.5281/zenodo.25538889"
 date-released: "2026-12-23"
 license: "MIT"
