@@ -4,7 +4,7 @@ build-backend = "chimerax.bundle_builder.cx_pep517"
 
 [project]
 name = "ChimeraX-PDBPrint"
-version = "0.6.9"
+version = "0.7.0"
 description = "PDBPrint Studio: multi-color protein & molecular 3D printing with native paint_color 3MF export"
 readme = { file = "README.md", content-type = "text/markdown" }
 license = "MIT"

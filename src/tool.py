@@ -75,7 +75,7 @@ def _get_installed_cx_version():
     try:
         return importlib.metadata.version("ChimeraX-PDBPrint")
     except Exception:
-        return "0.6.9"
+        return "0.7.0"
 
 
 class _UpdateCheckWorker(QtCore.QThread):
@@ -224,6 +224,7 @@ class _ExportWorker(QtCore.QThread):
                 negative_parts_map=neg_map,
                 progress_cb=_on_write_progress,
                 cancel_event=self.cancel_event,
+                subpart_res=cfg.get("subpart_res", 240),
             )
             self.progress.emit(100, "stage_write")
             self.finished_ok.emit({"mode": "export", "res": res, "p_rep": p_rep, "mag_stats": mag_stats})
@@ -1007,8 +1008,21 @@ class PDBPrintTool(ToolInstance):
             self.combo_parts.addItem("", val)
         self.lbl_slicer_mode = QtWidgets.QLabel()
         self.combo_slicer = QtWidgets.QComboBox()
-        for val in ("bambu", "prusa", "standard"):
+        for val in ("bambu", "bambu_subparts", "prusa", "standard"):
             self.combo_slicer.addItem("", val)
+        self.combo_slicer.currentIndexChanged.connect(self._update_export_controls)
+        self.lbl_subpart_res = QtWidgets.QLabel()
+        self.spin_subpart_res = QtWidgets.QSpinBox()
+        self.spin_subpart_res.setRange(80, 400)
+        self.spin_subpart_res.setSingleStep(20)
+        self.spin_subpart_res.setValue(240)
+        self.lbl_subpart_res_hint = QtWidgets.QLabel()
+        self.lbl_subpart_res_hint.setStyleSheet("color:#64748B; font-size:11px;")
+        self.subpart_res_row = QtWidgets.QWidget()
+        sr_h = QtWidgets.QHBoxLayout(self.subpart_res_row)
+        sr_h.setContentsMargins(0, 0, 0, 0)
+        sr_h.addWidget(self.spin_subpart_res)
+        sr_h.addWidget(self.lbl_subpart_res_hint, 1)
         self.lbl_auto_orient = QtWidgets.QLabel()
         self.combo_auto_orient = QtWidgets.QComboBox()
         for val in ("off", "min_toolchanges", "min_support"):
@@ -1017,8 +1031,10 @@ class PDBPrintTool(ToolInstance):
         meta_grid.addWidget(self.combo_parts, 0, 1)
         meta_grid.addWidget(self.lbl_slicer_mode, 1, 0)
         meta_grid.addWidget(self.combo_slicer, 1, 1)
-        meta_grid.addWidget(self.lbl_auto_orient, 2, 0)
-        meta_grid.addWidget(self.combo_auto_orient, 2, 1)
+        meta_grid.addWidget(self.lbl_subpart_res, 2, 0)
+        meta_grid.addWidget(self.subpart_res_row, 2, 1)
+        meta_grid.addWidget(self.lbl_auto_orient, 3, 0)
+        meta_grid.addWidget(self.combo_auto_orient, 3, 1)
         meta_grid.setColumnStretch(1, 1)
         exp_v.addLayout(meta_grid)
 
@@ -1152,6 +1168,9 @@ class PDBPrintTool(ToolInstance):
         self.chk_merge_colors.setEnabled(carry)
         self.spin_merge_count.setEnabled(carry and self.chk_merge_colors.isChecked())
         self.chk_snap_palette.setEnabled(carry)
+        is_sub = (self.combo_slicer.currentData() or "bambu") == "bambu_subparts"
+        self.lbl_subpart_res.setVisible(is_sub)
+        self.subpart_res_row.setVisible(is_sub)
 
     def _on_language_changed(self):
         lang = self.combo_lang.currentData()
@@ -1307,6 +1326,8 @@ class PDBPrintTool(ToolInstance):
         self.btn_preview_cost.setText(self._tr("btn_preview_cost"))
         self.lbl_parts_mode.setText(self._tr("lbl_parts_mode"))
         self.lbl_slicer_mode.setText(self._tr("lbl_slicer_mode"))
+        self.lbl_subpart_res.setText(self._tr("lbl_subpart_res"))
+        self.lbl_subpart_res_hint.setText(self._tr("lbl_subpart_res_hint"))
         self.lbl_auto_orient.setText(self._tr("lbl_auto_orient"))
 
         self.combo_parts.blockSignals(True)
@@ -1315,8 +1336,10 @@ class PDBPrintTool(ToolInstance):
         self.combo_parts.blockSignals(False)
 
         self.combo_slicer.blockSignals(True)
-        for i, k in enumerate(("slicer_bambu", "slicer_prusa", "slicer_standard")):
-            self.combo_slicer.setItemText(i, self._tr(k))
+        for i in range(self.combo_slicer.count()):
+            val = self.combo_slicer.itemData(i)
+            if val:
+                self.combo_slicer.setItemText(i, self._tr(f"slicer_{val}"))
         self.combo_slicer.blockSignals(False)
 
         self.combo_auto_orient.blockSignals(True)
@@ -1529,6 +1552,7 @@ class PDBPrintTool(ToolInstance):
             s_idx = self.combo_slicer.findData(p.get("export_slicer", "bambu"))
             if s_idx >= 0:
                 self.combo_slicer.setCurrentIndex(s_idx)
+            self.spin_subpart_res.setValue(max(80, min(400, int(p.get("subpart_res", 240)))))
             o_idx = self.combo_auto_orient.findData(p.get("export_auto_orient", "off"))
             if o_idx >= 0:
                 self.combo_auto_orient.setCurrentIndex(o_idx)
@@ -1603,6 +1627,7 @@ class PDBPrintTool(ToolInstance):
             "export_snap_palette": bool(self.chk_snap_palette.isChecked()),
             "export_parts": self.combo_parts.currentData() or "single",
             "export_slicer": self.combo_slicer.currentData() or "bambu",
+            "subpart_res": int(self.spin_subpart_res.value()),
             "export_check": bool(self.chk_print_check.isChecked()),
             "export_auto_orient": self.combo_auto_orient.currentData() or "off",
             "auto_check_updates": bool(self.chk_auto_update.isChecked()),
@@ -2638,6 +2663,7 @@ class PDBPrintTool(ToolInstance):
             "orient_mode": self.combo_auto_orient.currentData() or "off",
             "print_check": bool(self.chk_print_check.isChecked()),
             "slicer": self.combo_slicer.currentData() or "bambu",
+            "subpart_res": int(self.spin_subpart_res.value()),
             "save_path": save_path,
         }
 

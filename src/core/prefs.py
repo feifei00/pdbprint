@@ -124,6 +124,7 @@ DEFAULT_UI_PREFS = {
     "export_snap_palette": False,
     "export_parts": "single",
     "export_slicer": "bambu",
+    "subpart_res": 240,
     "export_check": True,
     "export_remove_cavities": True,
     "export_auto_orient": "off",

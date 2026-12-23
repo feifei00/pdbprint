@@ -19,10 +19,9 @@ def _triangle_rgb_from_drawing(drawing, tris, instance_rgba):
     c1 = vc[tris[:, 1], :3]
     c2 = vc[tris[:, 2], :3]
 
-    # Prefer majority vertex color to preserve sharp `color zone` boundaries
-    tri_rgb = np.rint(
-        (c0.astype(np.float32) + c1.astype(np.float32) + c2.astype(np.float32)) / 3.0
-    ).astype(np.uint8)
+    # Prefer majority vertex color to preserve sharp `color zone` boundaries.
+    # Never average 3 distinct vertex colors (avoids phantom junction colors like #918373).
+    tri_rgb = c0.astype(np.uint8, copy=True)
     m01 = np.all(c0 == c1, axis=1)
     m02 = np.all(c0 == c2, axis=1)
     m12 = np.all(c1 == c2, axis=1)
