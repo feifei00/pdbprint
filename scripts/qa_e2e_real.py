@@ -199,19 +199,35 @@ with tempfile.TemporaryDirectory() as tmpd:
         xml_all = "".join(z3.read(n).decode("utf-8", errors="ignore") for n in z3.namelist() if n.lower().endswith(".model"))
         assert 'paint_color="' in xml_all, "Missing paint_color in ChimeraX 3MF"
 
-    # 1b. All-branch export matrix: slicer (bambu, prusa, standard) x (single, multi-part) x carry_colors
+    # 1b. All-branch export matrix: slicer (bambu, bambu_subparts, prusa, standard) x (single, multi-part) x carry_colors
     assert parts[0].vertices.dtype == np.float32, f"Expected float32 vertices, got {{parts[0].vertices.dtype}}"
     p2 = PartMesh(name="cx_part2", vertices=parts[0].vertices + np.array([25.0, 0.0, 0.0], dtype=np.float32), triangles=parts[0].triangles, tri_rgb=parts[0].tri_rgb)
-    for sl in ("bambu", "prusa", "standard"):
+    for sl in ("bambu", "bambu_subparts", "prusa", "standard"):
         for grp in ([parts[0]], [parts[0], p2]):
             for cc in (True, False):
                 m_path = os.path.join(tmpd, f"qa_{{sl}}_{{len(grp)}}_{{int(cc)}}.3mf")
                 r_m = export_parts_to_3mf(grp, m_path, slicer=sl, carry_colors=cc)
                 assert r_m["n_tris"] > 0 and os.path.getsize(m_path) > 500
 
+    # 1b2. Non-manifold input fallback regression test for bambu_subparts (must NOT raise Not manifold)
+    nm_verts = np.vstack([parts[0].vertices, np.array([[0.0, 0.0, 99.0]], dtype=np.float32)])
+    nm_tris = np.vstack([parts[0].triangles, np.array([[parts[0].triangles[0, 0], parts[0].triangles[0, 1], len(parts[0].vertices)]], dtype=np.int32)])
+    nm_rgb = np.vstack([parts[0].tri_rgb, np.array([[230, 159, 0]], dtype=np.uint8)])
+    nm_part = PartMesh(name="nm_protein", vertices=nm_verts, triangles=nm_tris, tri_rgb=nm_rgb)
+    nm_3mf = os.path.join(tmpd, "qa_nm_subparts.3mf")
+    r_nm = export_parts_to_3mf([nm_part], nm_3mf, slicer="bambu_subparts", carry_colors=True)
+    assert r_nm["n_tris"] > 0 and os.path.getsize(nm_3mf) > 500
+
+    # 1b3. 3-way junction zero-phantom-color regression check
+    from chimerax.pdbprint.mesh_extract import _triangle_rgb_from_drawing
+    class _DummyDrw:
+        vertex_colors = np.array([[0, 114, 178, 255], [204, 121, 167, 255], [230, 159, 0, 255]], dtype=np.uint8)
+    j_rgb = _triangle_rgb_from_drawing(_DummyDrw(), np.array([[0, 1, 2]], dtype=np.int32), np.array([0, 0, 0, 255], dtype=np.uint8))
+    assert tuple(j_rgb[0].tolist()) in {{(0, 114, 178), (204, 121, 167), (230, 159, 0)}}, f"Phantom color created: {{j_rgb[0].tolist()}}"
+
     # 1c. Verify tool.py imports & OOM budget constants directly inside ChimeraX
     from chimerax.pdbprint.tool import MAX_EXPORT_TRIS, MAX_SURFACE_TRIS
-    assert MAX_SURFACE_TRIS <= 2_000_000 and MAX_EXPORT_TRIS <= 3_000_000
+    assert MAX_SURFACE_TRIS <= 4_000_000 and MAX_EXPORT_TRIS <= 8_000_000
 
     # 2. DSATUR coloring invariant check on dense 29-chain / 22-group graph
     valid_chains, chain_gid, groups = [], [], {{}}

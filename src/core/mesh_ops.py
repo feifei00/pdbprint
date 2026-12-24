@@ -72,15 +72,9 @@ def clean_mesh(vertices, triangles, tri_rgb, weld_tol=1e-5):
     remapped_t = remapped_t[distinct]
     kept_rgb = tri_rgb[distinct]
 
-    v0 = welded_v[remapped_t[:, 0]]
-    v1 = welded_v[remapped_t[:, 1]]
-    v2 = welded_v[remapped_t[:, 2]]
-    cross = np.cross(v1 - v0, v2 - v0)
-    area2 = np.linalg.norm(cross, axis=1)
-    valid_area = area2 > 1e-10
-    remapped_t = remapped_t[valid_area]
-    kept_rgb = kept_rgb[valid_area]
-
+    # Only drop triangles collapsed by vertex welding (two identical vertex indices).
+    # Never drop distinct-vertex sliver triangles: doing so punches 3-edge holes in watertight meshes
+    # and breaks downstream manifold3d CSG booleans (triggers Not manifold fallback).
     used_v, final_inv = np.unique(remapped_t.ravel(), return_inverse=True)
     final_v = welded_v[used_v]
     final_t = final_inv.reshape(-1, 3).astype(np.int32)

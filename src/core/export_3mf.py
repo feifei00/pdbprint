@@ -292,13 +292,16 @@ def _split_subparts_manifold_csg(verts, tris, cidx, uniq_colors, palette_hex, ba
     except Exception:
         return None
 
-    m_mesh = m3d.Mesh(
-        vert_properties=np.ascontiguousarray(verts, dtype=np.float32),
-        tri_verts=np.ascontiguousarray(tris, dtype=np.uint32),
-    )
-    m_mesh.merge()
-    m_ses = m3d.Manifold(m_mesh)
-    if m_ses.is_empty() or str(m_ses.status()) != "No error":
+    try:
+        m_mesh = m3d.Mesh(
+            vert_properties=np.ascontiguousarray(verts, dtype=np.float32),
+            tri_verts=np.ascontiguousarray(tris, dtype=np.uint32),
+        )
+        m_mesh.merge()
+        m_ses = m3d.Manifold(m_mesh)
+        if m_ses.is_empty() or str(m_ses.status()) != "No error":
+            return None
+    except Exception:
         return None
 
     vmin = verts.min(axis=0).astype(np.float64)
@@ -409,26 +412,29 @@ def _split_subparts_manifold_csg(verts, tris, cidx, uniq_colors, palette_hex, ba
     smooth_g = _taubin_smooth_shared_grid(g_coords, u_edges, n_iters=6, lam=0.45, mu=-0.46)
 
     subparts = []
-    for c_int in sorted(mapped_tris.keys()):
-        tc_loc = mapped_tris[c_int]
-        used_l, inv = np.unique(tc_loc, return_inverse=True)
-        cv = np.ascontiguousarray(smooth_g[used_l], dtype=np.float32)
-        ct = np.ascontiguousarray(inv.reshape(-1, 3), dtype=np.uint32)
-        cm = m3d.Mesh(vert_properties=cv, tri_verts=ct)
-        cm.merge()
-        cutter = m3d.Manifold(cm)
-        if cutter.is_empty() or str(cutter.status()) != "No error":
-            return None
-        inter = m_ses ^ cutter
-        if inter.is_empty():
-            continue
-        om = inter.to_mesh()
-        sub_v = np.ascontiguousarray(om.vert_properties[:, :3], dtype=np.float32)
-        sub_t = np.ascontiguousarray(om.tri_verts, dtype=np.int32)
-        if len(sub_t) == 0:
-            continue
-        hx = palette_hex[c_int].lstrip("#") if c_int < len(palette_hex) else f"{c_int + 1}"
-        subparts.append((f"{base_name}_C{c_int + 1}_{hx}", sub_v, sub_t, c_int + 1))
+    try:
+        for c_int in sorted(mapped_tris.keys()):
+            tc_loc = mapped_tris[c_int]
+            used_l, inv = np.unique(tc_loc, return_inverse=True)
+            cv = np.ascontiguousarray(smooth_g[used_l], dtype=np.float32)
+            ct = np.ascontiguousarray(inv.reshape(-1, 3), dtype=np.uint32)
+            cm = m3d.Mesh(vert_properties=cv, tri_verts=ct)
+            cm.merge()
+            cutter = m3d.Manifold(cm)
+            if cutter.is_empty() or str(cutter.status()) != "No error":
+                return None
+            inter = m_ses ^ cutter
+            if inter.is_empty():
+                continue
+            om = inter.to_mesh()
+            sub_v = np.ascontiguousarray(om.vert_properties[:, :3], dtype=np.float32)
+            sub_t = np.ascontiguousarray(om.tri_verts, dtype=np.int32)
+            if len(sub_t) == 0:
+                continue
+            hx = palette_hex[c_int].lstrip("#") if c_int < len(palette_hex) else f"{c_int + 1}"
+            subparts.append((f"{base_name}_C{c_int + 1}_{hx}", sub_v, sub_t, c_int + 1))
+    except Exception:
+        return None
 
     return subparts if subparts else None
 

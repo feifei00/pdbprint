@@ -65,8 +65,8 @@ from .update_check import fetch_latest_release, should_auto_check
 _Signal = getattr(QtCore, "Signal", None) or QtCore.pyqtSignal
 
 # Memory-safety budgets (a 3.8 M-triangle surface already produced 11.4 M-element edge arrays -> NumPy OOM)
-MAX_SURFACE_TRIS = 2_000_000
-MAX_EXPORT_TRIS = 3_000_000
+MAX_SURFACE_TRIS = 3_500_000
+MAX_EXPORT_TRIS = 6_000_000
 _OOM_TAG = "__OOM__:"
 
 
@@ -75,7 +75,7 @@ def _get_installed_cx_version():
     try:
         return importlib.metadata.version("ChimeraX-PDBPrint")
     except Exception:
-        return "0.7.0"
+        return "0.7.1"
 
 
 class _UpdateCheckWorker(QtCore.QThread):
@@ -171,6 +171,10 @@ class _ExportWorker(QtCore.QThread):
                     )
 
             self._check_cancel()
+            orient_cmp = None
+            if self.mode == "preview":
+                from .core.orientation import compare_orientations
+                orient_cmp = compare_orientations(parts, layer_height_mm=0.20)
             if cfg["orient_mode"] != "off":
                 parts, R, orient_stats = optimize_parts_orientation(
                     parts, mode=cfg["orient_mode"], layer_height_mm=0.20
@@ -204,7 +208,13 @@ class _ExportWorker(QtCore.QThread):
             self._check_cancel()
             if self.mode == "preview":
                 self.progress.emit(100, "stage_dfm")
-                self.finished_ok.emit({"mode": "preview", "p_rep": p_rep, "c_rep": c_rep, "mag_stats": mag_stats})
+                self.finished_ok.emit({
+                    "mode": "preview",
+                    "p_rep": p_rep,
+                    "c_rep": c_rep,
+                    "orient_cmp": orient_cmp,
+                    "mag_stats": mag_stats,
+                })
                 return
 
             self.progress.emit(72, "stage_write")
@@ -1037,6 +1047,14 @@ class PDBPrintTool(ToolInstance):
         meta_grid.addWidget(self.combo_auto_orient, 3, 1)
         meta_grid.setColumnStretch(1, 1)
         exp_v.addLayout(meta_grid)
+
+        self.lbl_orient_cmp = QtWidgets.QLabel()
+        self.lbl_orient_cmp.setWordWrap(True)
+        self.lbl_orient_cmp.setStyleSheet(
+            "background:#F1F5F9; color:#334155; border-radius:4px; padding:4px 8px; font-size:11px;"
+        )
+        self.lbl_orient_cmp.setVisible(False)
+        exp_v.addWidget(self.lbl_orient_cmp)
 
         self.chk_print_check = QtWidgets.QCheckBox()
         exp_v.addWidget(self.chk_print_check)
@@ -2697,7 +2715,27 @@ class PDBPrintTool(ToolInstance):
 
         p_rep = payload.get("p_rep")
         c_rep = payload.get("c_rep")
+        orient_cmp = payload.get("orient_cmp")
         mag_stats = payload.get("mag_stats")
+        if orient_cmp:
+            from .core.orientation import format_orientation_comparison_html
+            self.session.logger.info(format_orientation_comparison_html(orient_cmp, lang=self.lang), is_html=True)
+            m0 = orient_cmp["off"]
+            mt = orient_cmp["min_toolchanges"]
+            ms = orient_cmp["min_support"]
+            if self.lang.startswith("zh"):
+                self.lbl_orient_cmp.setText(
+                    f"原: {m0['tool_changes']}次 · 支撑 {m0['support_vol_cm3']:.1f}cm³ · 高{m0['height_mm']:.0f}mm  |  "
+                    f"最少换料: {mt['tool_changes']}次 · 支撑 {mt['support_vol_cm3']:.1f}cm³ · 高{mt['height_mm']:.0f}mm  |  "
+                    f"最少悬垂: {ms['tool_changes']}次 · 支撑 {ms['support_vol_cm3']:.1f}cm³ · 高{ms['height_mm']:.0f}mm"
+                )
+            else:
+                self.lbl_orient_cmp.setText(
+                    f"Orig: {m0['tool_changes']} swaps · supp {m0['support_vol_cm3']:.1f}cm³ · H {m0['height_mm']:.0f}mm  |  "
+                    f"MinSwaps: {mt['tool_changes']} swaps · supp {mt['support_vol_cm3']:.1f}cm³ · H {mt['height_mm']:.0f}mm  |  "
+                    f"MinSupp: {ms['tool_changes']} swaps · supp {ms['support_vol_cm3']:.1f}cm³ · H {ms['height_mm']:.0f}mm"
+                )
+            self.lbl_orient_cmp.setVisible(True)
         if p_rep:
             self.session.logger.info(p_rep["html"], is_html=True)
         if c_rep:
@@ -2878,11 +2916,19 @@ class PDBPrintTool(ToolInstance):
         total = int(sum(len(p.triangles) for p in parts))
         if total <= MAX_EXPORT_TRIS:
             return True
+        msg = self._tr("warn_too_many_tris", n=total, cap=MAX_EXPORT_TRIS)
+        ans = QtWidgets.QMessageBox.question(
+            self.tool_window.ui_area,
+            self._tr("warn_title"),
+            msg,
+            QtWidgets.QMessageBox.StandardButton.Yes | QtWidgets.QMessageBox.StandardButton.No,
+            QtWidgets.QMessageBox.StandardButton.No,
+        )
+        if ans == QtWidgets.QMessageBox.StandardButton.Yes:
+            return True
         self._set_busy(False)
         self._task_t0 = 0.0
-        msg = self._tr("warn_too_many_tris", n=total, cap=MAX_EXPORT_TRIS)
         self.lbl_status.setText(msg)
-        QtWidgets.QMessageBox.warning(self.tool_window.ui_area, self._tr("warn_title"), msg)
         return False
 
     def _start_export_after_extract(self, save_path):
