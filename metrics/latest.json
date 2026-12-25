@@ -1,11 +1,12 @@
 {
   "url": "https://cxtoolshed.rbvi.ucsf.edu/apps/chimeraxpdbprint",
-  "updated_utc": "2026-12-24 06:54:01",
-  "total_downloads": 29,
-  "delta_downloads": 1,
-  "latest_version": "0.7.0",
+  "updated_utc": "2026-12-25 07:12:53",
+  "total_downloads": 32,
+  "delta_downloads": 3,
+  "latest_version": "0.7.1",
   "version_changed": true,
   "versions_seen": [
+    "0.7.1",
     "0.7.0",
     "0.6.9",
     "0.6.8",
